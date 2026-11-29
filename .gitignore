@@ -1,0 +1,10 @@
+venv/
+pkg/
+results/
+bin/
+models/
+__pycache__/
+*.mlpackage
+*.mlmodelc
+*.gguf
+.DS_Store

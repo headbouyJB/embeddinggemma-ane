@@ -1,0 +1,9 @@
+# Versions used for every number in README.md (Python 3.12.13, macOS 27.2 / 27.2.1)
+coremltools==9.0
+numpy==2.5.5
+tokenizers==0.23.3
+# conversion, reference vectors and diagnostics only (not needed to run the compiled buckets):
+torch==2.15.0
+transformers==5.24.1
+sentence-transformers==6.3.0
+huggingface-hub==2.5.0

@@ -1,0 +1,36 @@
+macOS 27.2 (26B123), Apple M4, coremltools 9.0, numpy 2.5.5
+gelu mode TANH_APPROXIMATION; 524,288 fp16 inputs evenly spaced in [-8, 8]; reference float64
+
+sanity: identity linears alone on CPU_AND_NE [linear@NeuralEngine x2]: max |y - x| = 0.0e+00
+
+| variant | max abs err | mean abs err | x in [-8,-3) max / mean | x in [-3,-0.5) max / mean | x in [-0.5,0.5) max / mean | x in [0.5,3) max / mean | x in [3,8.001) max / mean | x at max |
+|---|---|---|---|---|---|---|---|---|
+| fp16 rounding of the reference (floor) | 9.73e-04 | 7.76e-05 | 9.35e-07 / 3.9e-08 | 6.10e-05 / 1.4e-05 | 1.22e-04 / 2.3e-05 | 9.73e-04 / 3.0e-04 | 9.73e-04 / 8.8e-05 | 3.381 |
+| native gelu, CPU_ONLY | 3.91e-03 | 1.94e-03 | 3.91e-03 / 2.5e-03 | 5.43e-04 / 1.4e-04 | 2.91e-04 / 3.5e-05 | 2.01e-03 / 4.1e-04 | 3.91e-03 / 3.4e-03 | -8.000 |
+| native gelu, CPU_AND_NE | 6.16e-03 | 3.22e-04 | 4.25e-04 / 4.7e-05 | 2.45e-03 / 4.4e-04 | 6.16e-03 / 1.8e-03 | 2.45e-03 / 6.1e-04 | 1.44e-03 / 9.3e-05 | 0.250 |
+| explicit formula, CPU_ONLY | 3.91e-03 | 1.94e-03 | 3.91e-03 / 2.5e-03 | 5.43e-04 / 1.3e-04 | 2.71e-04 / 3.3e-05 | 2.01e-03 / 4.1e-04 | 3.91e-03 / 3.4e-03 | -8.000 |
+| explicit formula, CPU_AND_NE | 1.99e-03 | 1.78e-04 | 1.12e-03 / 7.1e-05 | 1.03e-03 / 3.2e-04 | 3.85e-04 / 7.7e-05 | 1.99e-03 / 4.6e-04 | 1.68e-03 / 9.6e-05 | 2.975 |
+
+placement (MLComputePlan):
+  native gelu, CPU_ONLY: gelu@CPU
+  native gelu, CPU_AND_NE: gelu@NeuralEngine, linear@NeuralEngine x2
+  explicit formula, CPU_ONLY: add@CPU x2, mul@CPU x6, tanh@CPU
+  explicit formula, CPU_AND_NE: add@NeuralEngine x2, linear@NeuralEngine x2, mul@NeuralEngine x6, tanh@NeuralEngine
+macOS 27.2 (26B123), Apple M4, coremltools 9.0, numpy 2.5.5
+gelu mode EXACT; 524,288 fp16 inputs evenly spaced in [-8, 8]; reference float64
+
+sanity: identity linears alone on CPU_AND_NE [linear@NeuralEngine x2]: max |y - x| = 0.0e+00
+
+| variant | max abs err | mean abs err | x in [-8,-3) max / mean | x in [-3,-0.5) max / mean | x in [-0.5,0.5) max / mean | x in [0.5,3) max / mean | x in [3,8.001) max / mean | x at max |
+|---|---|---|---|---|---|---|---|---|
+| fp16 rounding of the reference (floor) | 9.76e-04 | 8.15e-05 | 1.90e-06 / 5.0e-08 | 6.10e-05 / 1.5e-05 | 1.22e-04 / 2.3e-05 | 9.76e-04 / 3.0e-04 | 9.76e-04 / 9.8e-05 | 2.270 |
+| native gelu, CPU_ONLY | 1.72e-03 | 9.70e-05 | 3.04e-06 / 1.0e-07 | 1.47e-04 / 2.1e-05 | 2.38e-04 / 3.2e-05 | 1.72e-03 / 3.7e-04 | 1.50e-03 / 1.1e-04 | 2.605 |
+| native gelu, CPU_AND_NE | 6.16e-03 | 2.85e-04 | 1.66e-04 / 1.5e-05 | 2.46e-03 / 3.2e-04 | 6.16e-03 / 1.8e-03 | 2.47e-03 / 5.5e-04 | 1.26e-03 / 1.0e-04 | 0.250 |
+| explicit formula, CPU_ONLY | 3.91e-03 | 1.94e-03 | 3.91e-03 / 2.5e-03 | 9.82e-04 / 2.5e-04 | 2.88e-04 / 3.3e-05 | 2.45e-03 / 4.5e-04 | 3.91e-03 / 3.3e-03 | -8.000 |
+| explicit formula, CPU_AND_NE | 2.41e-03 | 2.32e-04 | 1.38e-03 / 9.9e-05 | 1.27e-03 / 4.5e-04 | 4.02e-04 / 8.0e-05 | 2.41e-03 / 5.8e-04 | 2.10e-03 / 1.1e-04 | 2.975 |
+
+placement (MLComputePlan):
+  native gelu, CPU_ONLY: gelu@CPU
+  native gelu, CPU_AND_NE: gelu@NeuralEngine, linear@NeuralEngine x2
+  explicit formula, CPU_ONLY: add@CPU x2, mul@CPU x6, tanh@CPU
+  explicit formula, CPU_AND_NE: add@NeuralEngine x2, linear@NeuralEngine x2, mul@NeuralEngine x6, tanh@NeuralEngine

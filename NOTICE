@@ -1,0 +1,45 @@
+embeddinggemma-ane
+Code in this repository is licensed under the Apache License, Version 2.0 (see LICENSE), except as noted below.
+
+Model weights (not included)
+  This repository contains no model weights and no converted Core ML packages. The conversion script downloads
+  EmbeddingGemma-300M from Hugging Face (unsloth/embeddinggemma-300m, a copy of google/embeddinggemma-300m).
+  Those weights are provided under the Gemma Terms of Use (https://ai.google.dev/gemma/terms) and the Gemma
+  Prohibited Use Policy (https://ai.google.dev/gemma/prohibited_use_policy). The .mlpackage / .mlmodelc files you
+  build from them are derived from the weights; if you share them, the Gemma terms apply to them.
+
+coremltools (BSD-3-Clause)
+  bench/convert.py contains _cast_fixed, a modified copy of the _cast function in
+  coremltools/converters/mil/frontend/torch/ops.py (coremltools 9.0).
+
+  Copyright (c) 2020-2023, Apple Inc. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+  following conditions are met:
+  1. Redistributions of source code must retain the above copyright notice, this list of conditions and the
+     following disclaimer.
+  2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+     following disclaimer in the documentation and/or other materials provided with the distribution.
+  3. Neither the name of the copyright holder(s) nor the names of any contributors may be used to endorse or
+     promote products derived from this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+  WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+  PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+  INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE
+  GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+  LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+  OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Prior work
+  The attention layout in bench/eg_ane.py (bidirectional sliding window |q-k| < 257 as an additive mask, padding
+  mask, masked mean pooling, the two Dense heads, L2 normalisation) follows the 128-token Core ML port
+  erjigit17/embeddinggemma-300m-ane-coreml (published on Hugging Face under the Gemma licence). bench/eg_ane.py is a separate implementation; no file
+  from that repository is included here.
+
+Benchmark text (data/corpus.json)
+  data/corpus.json holds word windows cut by data/make_corpus.py (URLs stripped, seed 42) from public Markdown: the
+  README and CHANGELOG of the qmd project (MIT License, Copyright (c) 2024-2026 Tobi Lutke) and the README files
+  of npm packages from its dependency tree. data/THIRD_PARTY.md lists every source with its version, licence and
+  copyright line, and carries the licence texts. Each excerpt remains under the licence of the package it came
+  from, and copyright stays with its authors; it is included only as benchmark input.

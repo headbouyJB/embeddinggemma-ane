@@ -1,0 +1,24 @@
+# NAME|convert.py flags|env   (README section "What loses precision on the ANE, and the fixes", table rows in order)
+# These restate the flags of the original sweep (its log, diag-sweep-128.txt, is not in this repo). Original names:
+# naive=v1 resid=v0 resid-ln=v2 resid-maxsub=v3 resid-normmax=m0 first6..first23=k6..k23 beta32=b0 beta128=c1
+# beta128-tanh-normmax=c3 default=c5 tanh-nobeta=c6 sigmoid=c7 beta128-gpu=c1 on CPU_AND_GPU. Differences:
+#  - resid and first6..first23 ran with no flags on the defaults of the time; restated as --beta 1 --gelu op.
+#  - sigmoid ran as "--norm plain --rc 0.0078125 --gelu sigmoid" with no --beta; restated with today's default
+#    --beta auto:128 (its conversion log shows the auto:128 beta list, so this matches).
+naive|--alpha 1 --rc 1 --norm plain --beta 1 --gelu op|
+resid|--beta 1 --gelu op|
+resid-ln|--beta 1 --gelu op --norm ln|
+resid-maxsub|--beta 1 --gelu op --smax maxsub|
+resid-normmax|--beta 1 --gelu op --norm max --rc 1|
+first6|--beta 1 --gelu op|NLAYERS=6
+first12|--beta 1 --gelu op|NLAYERS=12
+first18|--beta 1 --gelu op|NLAYERS=18
+first21|--beta 1 --gelu op|NLAYERS=21
+first23|--beta 1 --gelu op|NLAYERS=23
+beta32|--norm max --rc 1 --beta auto:32 --gelu op|
+beta128|--norm max --rc 1 --beta auto:128 --gelu op|
+beta128-tanh-normmax|--norm max --rc 1 --beta auto:128 --gelu tanh|
+default|--rc 0.0078125 --norm plain --beta auto:128 --gelu tanh|
+tanh-nobeta|--norm max --rc 1 --beta 1 --gelu tanh|
+sigmoid|--rc 0.0078125 --norm plain --beta auto:128 --gelu sigmoid|
+beta128-gpu|--norm max --rc 1 --beta auto:128 --gelu op|CU=CPU_AND_GPU
