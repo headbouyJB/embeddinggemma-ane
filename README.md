@@ -4,7 +4,7 @@ Run [EmbeddingGemma-300M](https://ai.google.dev/gemma/docs/embeddinggemma) on th
 
 The build is a set of fixed-length Core ML models ("buckets"). A small router pads each input to the smallest bucket that fits and passes an attention mask. Three graph rewrites stop the ANE from losing precision. Each one is exact in real arithmetic.
 
-This repo has the conversion and benchmark scripts only. It contains **no weights and no converted models**: you download the weights yourself under the Gemma terms (see [Licence](#licence)) and build the models locally.
+This repo has the conversion and benchmark scripts, and a small OpenAI-compatible embeddings server ([Server](#server)). It contains **no weights and no converted models**: you download the weights yourself under the Gemma terms (see [Licence](#licence)) and build the models locally.
 
 ## Results
 
@@ -88,7 +88,7 @@ The llama.cpp figure on the mini came from an earlier client in the same study, 
 
 ## Limits
 
-- **Fixed buckets only.** Inputs are padded to the next bucket, which costs +10–11% with 10 buckets and +21–22% with 5 (64/512/768/1024/1536). Anything over the largest bucket is an error. The default set stops at 1,536 tokens; `bench/convert.py pkg/b/eg-2048.mlpackage 2048` adds the model's 2,048-token maximum.
+- **Fixed buckets only.** Inputs are padded to the next bucket, which costs +10–11% with 10 buckets and +21–22% with 5 (64/512/768/1024/1536). Anything over the largest bucket is an error (the server can truncate instead: `--truncate`). The default set stops at 1,536 tokens; `bench/convert.py pkg/b/eg-2048.mlpackage 2048` adds the model's 2,048-token maximum.
 - **Flexible shapes fall back to the CPU.**
   - `EnumeratedShapes`: all 2,261 ops on the CPU, 797 tok/s.
   - `RangeDim`: the compute plan claims the ANE (2,255 ops), but only for the default shape. The speed is that of `CPU_ONLY`: 9,234 vs 9,246 tok/s.
@@ -97,11 +97,11 @@ The llama.cpp figure on the mini came from an earlier client in the same study, 
   - The system cache seems to hold a limited number of programs. On the M4 Pro, a second load took 30.6 s, because three of the ten buckets recompiled.
   - A multifunction `.mlmodelc` was never cached (121.6 s, then 132.6 s), so serve from per-bucket `.mlmodelc` files.
   - Loading an `.mlpackage` recompiles it into `$TMPDIR` every time. Killed runs leave ~600 MB copies there.
-- **No server yet.** There is no `/v1/embeddings` endpoint. `bench/ane_embed.py` is a small library and CLI: tokeniser, bucket router, persistent input buffers.
+- **The server is one Python process with one model worker.** `server/ane_server.py` serves `/v1/embeddings`; its own limits are under [Server limits](#server-limits). `bench/ane_embed.py` is the same router as a small library and CLI.
 - **Building needs a big machine.** Conversion peaks at 4.7–8.1 GB RSS and 22–40 s per bucket. Each fp16 bucket is 588–603 MB, and the 10 compiled buckets take 5.8 GB on disk. Build on one Mac and copy the `.mlmodelc` files to the target.
 - **Not the same vectors as llama.cpp.** Against llama.cpp Q8_0, ANE vectors have cosine 0.99947 min / 0.99971 mean on chunks (queries 0.99989). Re-embed an index rather than mixing the two.
 - **8-bit weights** (`convert.py ... --q8`) halve the size. Their chunks min is 0.998699, though, below llama.cpp Q8_0, so fp16 is the default.
-- **Not measured:** power (`powermetrics` needs root), batching (inputs are fixed at `(1, S)`), and any chip other than the M4 and M4 Pro.
+- **Not measured:** power (`powermetrics` needs root), batched model calls (inputs are fixed at `(1, S)`; the server runs a request's inputs one by one), and any chip other than the M4 and M4 Pro.
 - Tokenisation (0.37 ms per chunk with the HF tokenizer) is not included in the tok/s figures; it would cost about 1.2%.
 
 ## What loses precision on the ANE, and the fixes
@@ -183,6 +183,139 @@ D = e.embed_documents(["first chunk ...", "second chunk ..."])        # (2, 768)
 
 On the 60 fidelity texts its vectors equal those from `bench/ane_bench.py` (cosine ≥ 0.99999994; `bench/embed_check.py pkg/c <tokenizer.json> results/repro1130-NE.vec.npy`). Keep the process resident: the first load compiles for the ANE.
 
+## Server
+
+`server/ane_server.py` is an OpenAI-compatible embeddings server for the compiled buckets. It uses only the standard library (`http.server`) plus numpy, coremltools and tokenizers from `requirements.txt`.
+
+```sh
+venv/bin/python server/ane_server.py --models pkg/c --tokenizer <path to the model's tokenizer.json>
+# listening on http://127.0.0.1:8095; GET /health returns 200 once all 10 buckets are loaded and warmed
+curl -s http://127.0.0.1:8095/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"input": ["task: search result | query: how do I run the tests"]}'
+```
+
+Options: `--host` (default `127.0.0.1`), `--port` (default `8095`), `--truncate`, `--model-name` (default `embeddinggemma-300m-ane`), `--slice`, `--max-inputs`, `--max-body-mb`, `--max-queue` (default 256), `--drain-s` (default 30), `--log-requests`. The tokenizer is `tokenizer.json` from the `unsloth/embeddinggemma-300m` snapshot (step 2 of [Reproduce](#reproduce)). Only the Rust `tokenizers` library reads it. The server stops coremltools from importing torch and transformers, which saves about 0.2 GB.
+
+**Endpoints**
+
+| endpoint | |
+|---|---|
+| `POST /v1/embeddings` (also `/embeddings`) | `input`: a string or a list of strings (token-id input is not supported). Optional `model` (echoed back in the response), `encoding_format` (`float` or `base64`, little-endian float32), and `dimensions` (768, 512, 256 or 128: EmbeddingGemma's Matryoshka sizes; truncated, then renormalised in fp32). Returns the OpenAI shape: `data[i].embedding` and `data[i].index` in input order, and `usage.prompt_tokens` / `total_tokens` (real tokens, including `<bos>` and `<eos>`). Every vector is L2-normalised in fp32. |
+| `GET /v1/models` | one model: its id, `max_tokens` (1536), the bucket list, the supported `dimensions`, and whether `--truncate` is on |
+| `GET /health` | `200 {"status": "ok", ...}` once every bucket is loaded and warmed; `503 {"status": "loading", "loaded": k, ...}` before that. Embedding requests get 503 until then. |
+| `GET /metrics` | Prometheus text: requests by path and status, inputs, real and padded tokens, truncated inputs, a request-latency histogram, queue wait, predict time, queue depth, load time, peak RSS |
+
+Errors use the OpenAI shape, `{"error": {"message", "type", "param", "code"}}`, with status 400 for a bad request, 404, 411/413 for a missing or oversized body, 503 while loading, while shutting down, or when `--max-queue` requests are already queued or running, and 500 if a predict fails. `--max-queue` counts every accepted request until its embeddings are done, so it bounds the server's pending work; `ane_embed_queue_depth` in `/metrics` is that count.
+
+**The server adds no prompt prefixes.** Like llama-server, it embeds exactly the text it receives. EmbeddingGemma expects its retrieval prompts, so the client adds them:
+- queries: `task: search result | query: <query>`;
+- documents: `title: <title or "none"> | text: <document>`.
+
+Vectors embedded without the prompts are a different vector space from vectors embedded with them; don't mix the two in one index. There is no `--prefix-query` / `--prefix-doc`: the OpenAI request has no field that says whether an input is a query or a document, so only the client can choose. For example, a qmd configuration with remote embeddings that adds the prompts itself:
+
+```yaml
+models:
+  embed: "http://127.0.0.1:8095/v1#embeddinggemma-300m-ane"
+  embedOptions:
+    format: embeddinggemma   # adds the query and document prompts above
+```
+
+qmd checks that the response's `model` equals the id after `#`. The server echoes the request's `model`, so any id works.
+
+**Inputs longer than 1,536 tokens** (the largest bucket):
+- **default:** the whole request fails with 400, naming the first such input and its length, e.g. `input[1] is 2002 tokens; the maximum is 1536 (the largest bucket). Split it, or start the server with --truncate`;
+- **`--truncate`:** such inputs are truncated as the Hugging Face tokenizer does: `<bos>`, the first 1,534 text tokens, `<eos>`. `usage.prompt_tokens` counts the truncated length, and `/metrics` counts truncated inputs. sentence-transformers would keep up to 2,048 tokens for this model, so a truncated vector is not the reference vector for that text. Build a 2,048 bucket (`bench/build.sh 2048`) to serve the model's full length; the server picks up every `eg-<S>.mlmodelc` in `--models`.
+
+Both paths are tested (`tests/test_server.py`, `TestLength`).
+
+**How it runs the model:**
+- One worker thread owns every Core ML model: it loads them with `CPU_AND_NE` set explicitly, warms each bucket with one full-length predict, and is the only thread that calls `predict()`.
+- HTTP threads (`ThreadingHTTPServer`) parse, tokenise and validate, then queue the request and wait.
+- The worker runs a request's inputs sorted by length, so it walks the buckets in order, each in a persistent input buffer (the crash workaround in [Known issues](#known-issues)).
+- It takes `--slice` inputs (default 8) from one request, then serves the next request, round-robin. It picks up newly arrived requests before every slice, so one that arrives mid-slice goes next. So a bulk re-index holds a single query back by at most one slice per other active request: about 0.8 s on the M4 Pro with eight 1,536-token inputs, usually much less. With a stubbed 10 ms predict (`tests/test_server_stub.py`), a query that arrived mid-slice waited for 5 bulk predicts (the rest of that slice), and one behind two bulk requests waited for 13 (at most 16).
+- On SIGTERM or SIGINT it stops accepting requests (503), finishes every accepted one for up to `--drain-s` (30 s), then exits. Requests still unfinished after that are dropped. The launchd template's `ExitTimeOut` (40 s) leaves room for the drain.
+- Each input is still one `(1, S)` predict: "batching" here means one HTTP round trip and one queue entry per request, not a batched model call.
+
+The log (stderr) has the load and warm-up time of each bucket. The first load after install or a cache eviction compiles every bucket for the ANE: about 2 minutes for 10 buckets (see [Limits](#limits)). A cached start took 1.0–1.7 s on the M4 Pro and 1.0–2.2 s on the mini, including the warm-up predicts. `/health` stays at 503 until the end.
+
+### Server results
+
+Run through HTTP on localhost with `bench/http_bench.py`, compared with `bench/ane_bench.py` in-process on the same machine the same day (2026-11-30): the MacBook Pro (M4 Pro) and the Mac mini (M4) from [Results](#results). Both were run without `nice` or the memory guard. Each HTTP figure is the median of 3 benchmark runs on one server process; the in-process figures are the better of 2–3 runs. HTTP tok/s counts `usage.prompt_tokens` and includes tokenisation, JSON and HTTP. The in-process figures use pre-tokenised input.
+
+| | M4 Pro: in-process | M4 Pro: HTTP | M4 Mac mini: in-process | M4 Mac mini: HTTP |
+|---|---|---|---|---|
+| first 64 chunks (38,070 tokens), 1 request of 64 | 20,549 tok/s | **20,273 tok/s** (−1.3%) | 19,503 tok/s | **19,285 tok/s** (−1.1%) |
+| first 64 chunks, 1 chunk per request | – | 19,916 tok/s (−3.1%) | – | 18,857 tok/s (−3.3%) |
+| all 256 chunks (166,535 tokens), 4 requests of 64 | 20,019 tok/s | **19,776 tok/s** (−1.2%) | 18,672 tok/s | **18,486 tok/s** (−1.0%) |
+| one query, p50 / p90 | 2.36 / 2.38 ms | **2.84 / 2.92 ms** (+0.5 ms) | 3.69 / 3.73 ms | **4.20 / 4.26 ms** (+0.5 ms) |
+| fidelity: chunks min, over 512 min, queries min | 0.999872, 0.999872, 0.999989 | identical | 0.999872, 0.999872, 0.999989 (mini table above) | identical |
+| peak RSS (`ru_maxrss`) | 0.72 GB | 0.83 GB | 0.44 GB | 0.74 GB |
+
+The HTTP overhead is about 1% on batched throughput, 3% when each chunk is its own request, and 0.5 ms per query, on both machines. The server's peak RSS was 0.1 GB above the benchmark's on the M4 Pro and 0.3 GB above on the mini (the benchmark uses pre-tokenised input and never loads the tokenizer). Peak RSS varied between server runs: 0.71–0.93 GB on the M4 Pro, 0.51–0.74 GB on the mini. The server's vectors are bit-identical to `bench/ane_embed.py` on the 60 fidelity texts, batched or one at a time (`tests/test_server.py`).
+
+Commands (from the repo root):
+
+```sh
+# in-process
+venv/bin/python bench/ane_bench.py CPU_AND_NE results/inproc pkg/c/eg-64.mlmodelc:64 … pkg/c/eg-1536.mlmodelc:1536 --sets=first64,all256,query
+# HTTP: start the server, then run the client 3 times
+venv/bin/python server/ane_server.py --tokenizer <tokenizer.json> --port 8095 &
+venv/bin/python bench/http_bench.py http://127.0.0.1:8095 results/http --pid=<server pid>
+```
+
+`http_bench.py` sends every request over one keep-alive connection: `fid` (the 60 fidelity texts in one request, checked against `results/ref-st-cpu-fp32.vec.npy`), `first64` (batched, then one chunk per request, best of 2), `all256` (in requests of `--batch`, default 64, the most qmd sends at once), and `query` (the 10 queries × 10, one per request). It reads the server's peak RSS from `/metrics`.
+
+Run-to-run noise: the first `all256` pass after a server start was 7–20% slower than later passes in 8 of 16 starts: 5 of 7 under `nice -n 10` (as `bench/guard.sh` runs it), 3 of 9 without. It happened in 1 of 13 in-process runs as well (17,232 tok/s on the M4 Pro, under background system load). Later passes were steady. The cause is not identified. Seven of the 16 server starts, and 8 of the 13 in-process runs (scratch probes of the same router, not `ane_bench.py`), were recorded from console output only; their raw files were not kept. The table uses servers run without `nice`; one M4 Pro HTTP run had a slow first pass (17,339 tok/s), which the median leaves out; don't run the service at a lowered priority (`Nice`, or `ProcessType` `Background`, in launchd).
+
+### Server tests
+
+```sh
+ANE_TOKENIZER=<tokenizer.json> venv/bin/python -m unittest tests.test_server -v
+```
+
+They start two servers (default and `--truncate`) on ports 18195 and 18196 (`ANE_TEST_PORT` moves them) and compare them with `bench/ane_embed.py` loaded in the test process:
+- the response shape, `base64`, `dimensions`, `/v1/models`, `/health` (503 while loading, then 200), `/metrics`, and error responses;
+- the 60 fidelity texts in one request vs `ane_embed.py` (cosine ≥ 0.9999999; in practice bit-identical), and one text per bucket;
+- a mixed-length batch vs the same texts one per request (cosine ≥ 0.9999999; bit-identical);
+- the 400 and `--truncate` paths;
+- 8 concurrent clients, 12 requests each, each starting together and opening a new connection per request, all checked against `ane_embed.py`;
+- an idle period (`ANE_IDLE_SECONDS`, default 600; 0 skips it) after requests on every bucket, then the same requests again: the server must still be alive with the same vectors.
+
+All 13 passed with an 11-minute idle on both machines: 729 s in total on the M4 Pro, 689 s on the mini (peak RSS 2.1 GB for the three processes). The concurrency test first failed on the mini with `Connection reset by peer`: `ThreadingHTTPServer`'s default listen backlog of 5 overflowed when 8 clients connected at once. It failed 3 of 3 times like that, and passed 3 of 3 once the backlog was raised to 128 (one failing run has a saved log; the rest were recorded from console output).
+
+`tests/test_server_stub.py` replaces the model with a stub (no Core ML; the HTTP cases need `ANE_TOKENIZER`) and checks the scheduling and HTTP edges:
+- a query that arrives mid-slice runs after the rest of that slice, and one behind two bulk requests after at most one slice of each;
+- with `max_queue=4`, a fifth request while four are queued or running gets 503, and `ane_embed_queue_depth` reads 4;
+- shutdown finishes accepted requests, refuses new ones, and the worker exits;
+- a negative `Content-Length` gets 400, and `/metrics` labels 404s `path="other"`, never with the client's path.
+
+On the M4 Pro, after the review fixes, both files passed together: 20 tests in 27 s, with the idle test skipped. With the stub, a mid-slice query waited for 5 bulk predicts (88 ms at 10 ms each); before the fix it waited for 13.
+
+### Run as a service (launchd)
+
+`deploy/com.example.embeddinggemma-ane.plist` is a per-user launchd agent template with `RunAtLoad`, `KeepAlive` (restart on any exit, at most every 30 s) and log paths of your choosing.
+
+1. Replace every `/ABSOLUTE/PATH/...` placeholder (launchd does not expand `~`). Change the label if you like.
+2. Keep the repo, venv, models, tokenizer and logs **outside** `~/Documents`, `~/Desktop` and `~/Downloads`. macOS privacy controls (TCC) guard those folders (the same applies to iCloud Drive and removable or network volumes). A launchd agent that reads them waits on a permission check instead of starting: in a test from a repo under `~/Documents`, the Python process sat blocked in `open()` and never bound its port.
+3. Install and start it:
+   ```sh
+   cp deploy/com.example.embeddinggemma-ane.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.embeddinggemma-ane.plist
+   curl -s http://127.0.0.1:8095/health   # 503 while loading, then 200
+   ```
+4. To restart or stop: `launchctl kickstart -k gui/$(id -u)/com.example.embeddinggemma-ane` or `launchctl bootout gui/$(id -u)/com.example.embeddinggemma-ane`.
+
+A model-load failure exits non-zero, and `KeepAlive` retries it every 30 s. The first start after install compiles the buckets (about 2 minutes); clients should poll `/health` until it returns 200; during a first-time compile it can be slow to answer, so poll with a generous timeout. The template has not been run as an installed agent; a copy with real paths was started under `launchctl bootstrap` only for the TCC check in step 2.
+
+### Server limits
+
+- **One model worker, one ANE.** Requests are served one slice at a time, so concurrent clients share the throughput above; they don't add to it.
+- **Fixed buckets and padding** apply as in [Limits](#limits). `/metrics` reports real and padded tokens.
+- **No authentication and no TLS.** It binds to `127.0.0.1` by default. Put it behind something else before exposing it with `--host`.
+- **Memory:** 0.5–0.9 GB RSS with 10 buckets. Loading the 262k-entry tokenizer alone peaks at about 0.4 GB. The ANE side is not visible without root.
+- **No token-id input, no `user` field handling, no streaming.** `model` is not checked: any id is accepted and echoed.
+- **Not tested** under an installed launchd agent, across a reboot, or with a real client: qmd has not been run against it, only `bench/http_bench.py`, the tests and curl.
+
 ## Known issues
 
 - **A crash with several models loaded.** Core ML releases the previous input's `MLFeatureValue` on a background queue (`MLE5ExecutionStream resetAfterLingering`). When that drops the last reference to a numpy array, coremltools frees it without the GIL. The result is a SIGSEGV in `_PyObject_Free` after some idle time. The workaround is persistent per-shape input buffers, filled in place; both `ane_bench.py` and `ane_embed.py` do this.
@@ -198,6 +331,10 @@ On the 60 fidelity texts its vectors equal those from `bench/ane_bench.py` (cosi
 | `bench/make_multifn.py`, `bench/run_mf10.sh` | merge buckets into one multifunction package and benchmark it |
 | `bench/ane_bench.py` | bucket router benchmark: fidelity, throughput, query latency, `--plan` placement |
 | `bench/ane_embed.py`, `bench/embed_check.py` | minimal embedder library and CLI, and its check against `ane_bench.py` |
+| `server/ane_server.py` | OpenAI-compatible `/v1/embeddings` server ([Server](#server)) |
+| `bench/http_bench.py`, `tests/test_server.py`, `tests/test_server_stub.py` | the server's HTTP benchmark, its tests on the real buckets, and its scheduling/HTTP tests with a stubbed model |
+| `deploy/com.example.embeddinggemma-ane.plist` | launchd agent template for the server |
+| `PORTING.md` | lessons for porting this approach to another NPU (OpenVINO, QNN, Ryzen AI) |
 | `bench/bucket_lat.py`, `bench/load_test.py`, `bench/load_sep.py`, `bench/load_mf.py` | per-bucket latency, compile, and load-time tests |
 | `bench/diag.py`, `bench/diag_sweep.sh`, `bench/diag_variants.txt`, `bench/probe.py`, `bench/layerstats.py` | precision diagnosis |
 | `bench/ref_st.py`, `bench/tokenize_sets.py` | reference vectors and pre-tokenised inputs |

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent template for server/ane_server.py. Replace every /ABSOLUTE/PATH/... placeholder
+  (launchd does not expand ~ or $HOME), then install it as a per-user agent (README, "Run as a service").
+  Logs go wherever StandardOutPath / StandardErrorPath point; the server writes its log to stderr.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.embeddinggemma-ane</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/venv/bin/python</string>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/server/ane_server.py</string>
+    <string>--models</string>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/pkg/c</string>
+    <string>--tokenizer</string>
+    <string>/ABSOLUTE/PATH/TO/tokenizer.json</string>
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>8095</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- restart after any exit, including a crash or a failed model load -->
+  <key>KeepAlive</key>
+  <true/>
+  <!-- at least this many seconds between restarts -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <!-- on stop, launchd sends SIGTERM and waits this long before SIGKILL; the server drains for up to 30 s (--drain-s) -->
+  <key>ExitTimeOut</key>
+  <integer>40</integer>
+
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PATH/TO/LOGS/embeddinggemma-ane.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PATH/TO/LOGS/embeddinggemma-ane.err.log</string>
+</dict>
+</plist>
