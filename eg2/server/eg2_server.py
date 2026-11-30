@@ -60,24 +60,32 @@ EG_PREFIX_RE = re.compile(r"^(?:task: [^\n|]*\| query: ?|title: [^\n]*? \| text:
 # (eg2/README.md, Known issues). --allow-unmarked-buckets loads unmarked buckets other than UNMARKED_NEVER, with a warning.
 REQUIRED_ATTN = "mqa-fold"
 MIN_CONVERTER = 2
-UNMARKED_NEVER = {2048}   # an unmarked 2048 bucket is always skipped: that is the shape the old form gets wrong
+# an unmarked bucket near 2048 is always skipped: the old form failed at 2048 in the full model and at 2016-2048 in a
+# one-layer slice, so the whole window 1985..2112 (above the last correct shape built, 1984) is guarded
+UNMARKED_NEVER = range(1985, 2113)
 _MD_RE = re.compile(rb"\n([\x01-\x7f])(eg2\.[a-z0-9_.]+)\x12([\x00-\x7f])")
 
 
 def bucket_marker(path):
     """-> the eg2.* user_defined_metadata of a compiled bucket ({} if none), read from its coremldata.bin (a protobuf;
-    each entry is a map field: key string, value string) or, in an .mlpackage, from its model.mlmodel."""
+    each entry is a map field: key string, value string) or, in an .mlpackage, from its model.mlmodel.
+    Fails closed: an unreadable, truncated or unparseable file gives {} or a partial dict, which marker_ok() rejects."""
     out = {}
     for name in ("coremldata.bin", os.path.join("Data", "com.apple.CoreML", "model.mlmodel")):
         f = os.path.join(path, name)
         if not os.path.isfile(f):
             continue
-        with open(f, "rb") as fh:
-            b = fh.read(1 << 20)   # the metadata sits in the first few kB
+        try:
+            with open(f, "rb") as fh:
+                b = fh.read(1 << 20)   # the metadata sits in the first few kB
+        except OSError:
+            return {}
         for m in _MD_RE.finditer(b):
             if m.group(1)[0] != len(m.group(2)):
                 continue
             n = m.group(3)[0]; v = b[m.end():m.end() + n]
+            if len(v) != n:   # truncated value
+                continue
             try:
                 out[m.group(2).decode()] = v.decode()
             except UnicodeDecodeError:
@@ -171,13 +179,13 @@ class TextWorker(threading.Thread):
                 self.paths[S] = p
             elif allow_unmarked and not md and S not in UNMARKED_NEVER:
                 log.warning("text bucket %d: no build marker (built before the MQA fold); loaded because of "
-                            "--allow-unmarked-buckets. Rebuild it with bench/build.sh", S)
+                            "--allow-unmarked-buckets. Move it out of --text-models and rebuild it with bench/build.sh", S)
                 self.paths[S] = p
             else:
                 why = (f"marker {md} is not eg2.attn={REQUIRED_ATTN}, eg2.converter>={MIN_CONVERTER}" if md
                        else "no build marker (built before the MQA fold)")
                 self.skipped[S] = why
-                log.warning("text bucket %d SKIPPED: %s; rebuild it with bench/build.sh (%s)", S, why, p)
+                log.warning("text bucket %d SKIPPED: %s; move it out of --text-models and rebuild it with bench/build.sh (%s)", S, why, p)
         if not self.paths:
             raise FileNotFoundError(f"no servable eg2-<S>.mlmodelc in {model_dir}"
                                     + (f" (skipped: {self.skipped})" if self.skipped else ""))
@@ -895,7 +903,7 @@ def main(argv=None):
     ap.add_argument("--text-models", default="pkg/c", help="directory of eg2-<S>.mlmodelc text buckets; only buckets with "
                     "the build marker eg2.attn=mqa-fold are loaded (others are skipped with a warning)")
     ap.add_argument("--allow-unmarked-buckets", action="store_true",
-                    help="also load buckets built before the marker existed (never an unmarked 2048), with a warning")
+                    help="also load buckets built before the marker existed (never an unmarked one of 1985-2112 tokens), with a warning")
     ap.add_argument("--vision-model", default=None, help="vision .mlmodelc, or comma-separated stage packages in layer order "
                     "(recommended on the ANE: text queries then wait at most one stage); omit for a text-only server")
     ap.add_argument("--vision-yield-max-s", type=float, default=2.0, help="max wait of the vision child for text queries at a stage boundary")

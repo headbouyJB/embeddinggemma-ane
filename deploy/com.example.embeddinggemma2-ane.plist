@@ -44,7 +44,12 @@
 
   <key>RunAtLoad</key>
   <true/>
-  <!-- restart after any exit, including a crash or a failed model load -->
+  <!-- restart after any exit, including a crash or a failed model load. Kept deliberately for configuration errors too:
+       with no servable bucket in pkg/c (for example only buckets from before the MQA fold, which the server skips) the
+       server exits non-zero, and launchd retries it every ThrottleInterval (30 s), logging the reason to
+       StandardErrorPath each time. Once pkg/c holds rebuilt buckets the next retry starts normally, without a reinstall.
+       To stop the retries instead, use KeepAlive <dict><key>SuccessfulExit</key><false/></dict> only together with a
+       wrapper that exits 0 on that error; as is, any non-zero exit is retried either way. -->
   <key>KeepAlive</key>
   <true/>
   <!-- at least this many seconds between restarts -->

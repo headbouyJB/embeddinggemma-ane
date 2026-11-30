@@ -1,6 +1,7 @@
 #!/bin/bash
 # The checks run on the 16 GB M4 Mac mini, one step at a time: bash bench/mini_run.sh first|router|idle|lcpp
-# Copy eg2/ with pkg/c/ (built on another Mac; no 2048), weights/embed_f16.npy, weights/tokenizer.json and
+# Copy eg2/ with pkg/c/ (built on another Mac; the 2026-11-30 run used 12 buckets built before the MQA fold, without
+# 2048; the current server needs buckets from the current bench/build.sh), weights/embed_f16.npy, weights/tokenizer.json and
 # results/{tokens.json,ref-fid.vec.npy,ref-long.vec.npy} first. One process at a time under nice 10 (guard_mini.sh), a
 # hard time limit on every load (to.sh). PY, GGUF and LLAMA_SERVER override the defaults below.
 set -u; cd "$(dirname "$0")/.."; PY=${PY:-../venv/bin/python}; mkdir -p results

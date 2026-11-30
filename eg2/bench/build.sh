@@ -12,10 +12,17 @@
 # fault of the older repeat_interleave form (eg2/README.md, Known issues) and carries the build marker the server checks.
 # FLAGS with any other --attn form (e.g. FLAGS="--attn repeat", for the repro) builds into pkg/repro/ only, unvalidated;
 # such a package is never placed in pkg/c/, and the server would refuse it anyway (no mqa-fold marker).
+# An existing pkg/c/ bucket without the marker (built before the fold) is moved to pkg/old/ and rebuilt, not skipped.
 cd "$(dirname "$0")/.."; mkdir -p pkg/b pkg/c results; TL=${TL:-600}; MINCOS=${MINCOS:-0.9999}; VALIDATE=${VALIDATE:-1}
 case " $FLAGS " in *" --attn mqa-fold "*|*" --attn=mqa-fold "*) OUT0=pkg/c ;; *" --attn"*) OUT0=pkg/repro ;; *) OUT0=pkg/c ;; esac
 for S in "$@"; do
   OUT=$OUT0; mkdir -p $OUT
+  if [ "$OUT" = pkg/c ] && [ -d "pkg/c/eg2-$S.mlmodelc" ] && ! grep -aqs "mqa-fold" "pkg/c/eg2-$S.mlmodelc/coremldata.bin"; then
+    # a bucket from before the MQA fold (no build marker; the server would skip it): move it aside and rebuild
+    mkdir -p pkg/old; D="pkg/old/eg2-$S.mlmodelc"; [ -e "$D" ] && D="pkg/old/eg2-$S.$(date +%Y%m%d%H%M%S).mlmodelc"
+    mv "pkg/c/eg2-$S.mlmodelc" "$D"; [ -f "pkg/c/eg2-$S.scales.json" ] && mv "pkg/c/eg2-$S.scales.json" "${D%.mlmodelc}.scales.json"
+    echo "$S: pkg/c/eg2-$S.mlmodelc had no mqa-fold marker: moved to $D, rebuilding"
+  fi
   [ -d $OUT/eg2-$S.mlmodelc ] && { echo "$S: $OUT/eg2-$S.mlmodelc exists, skipped"; continue; }
   t0=$(date +%s)
   rm -f results/conv-$S.log results/conv-$S.rsspeak results/valid-$S.log results/compile-$S.log   # a stale log can never pass a new bucket

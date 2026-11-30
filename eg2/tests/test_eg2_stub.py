@@ -248,6 +248,12 @@ class TestBucketMarker(unittest.TestCase):
         d = model_dir({512: MARK})
         self.assertEqual(A.bucket_marker(os.path.join(d, "eg2-512.mlmodelc")), dict(MARK, **{"eg2.seq": "512"}))
         self.assertEqual(A.bucket_marker(d), {})                       # no coremldata.bin: no marker
+        # fails closed: random bytes, a truncated entry, or a value cut short never read as a valid marker
+        for i, junk in enumerate((os.urandom(4096), marker_bin(MARK)[:-3], b"\n\x08eg2.attn\x12\x08mqa-fo")):
+            p = os.path.join(d, f"eg2-{9000 + i}.mlmodelc"); os.mkdir(p)
+            with open(os.path.join(p, "coremldata.bin"), "wb") as f:
+                f.write(junk)
+            self.assertFalse(A.marker_ok(A.bucket_marker(p)), i)
         self.assertTrue(A.marker_ok(MARK))
         for bad in ({}, {"eg2.attn": "repeat", "eg2.converter": "2"}, {"eg2.attn": "mqa-fold", "eg2.converter": "1"},
                     {"eg2.attn": "mqa-fold"}, {"eg2.attn": "mqa-fold", "eg2.converter": "x"}):
@@ -261,12 +267,14 @@ class TestBucketMarker(unittest.TestCase):
         self.assertEqual(sorted(w.skipped), [1792, 2304, 3072])
         self.assertEqual(sum("SKIPPED" in m for m in cm.output), 3)
 
-    def test_allow_unmarked_never_loads_an_unmarked_2048(self):
+    def test_allow_unmarked_never_loads_an_unmarked_bucket_near_2048(self):
         with self.assertLogs("eg2_server", "WARNING") as cm:
-            w = self.worker({512: None, 1792: None, 2048: None, 2304: {"eg2.attn": "repeat", "eg2.converter": "2"}}, allow=True)
-        self.assertEqual(w.buckets, [512, 1792])                       # loaded with a warning each
-        self.assertEqual(sorted(w.skipped), [2048, 2304])               # a wrong marker is never "unmarked"
-        self.assertEqual(sum("--allow-unmarked-buckets" in m for m in cm.output), 2)
+            w = self.worker({512: None, 1792: None, 1984: None, 1985: None, 2016: None, 2048: None, 2112: None, 2113: None,
+                             2304: {"eg2.attn": "repeat", "eg2.converter": "2"}}, allow=True)
+        self.assertEqual(w.buckets, [512, 1792, 1984, 2113])           # loaded with a warning each
+        self.assertEqual(sorted(w.skipped), [1985, 2016, 2048, 2112, 2304])   # the window 1985..2112; a wrong marker
+        self.assertEqual(sum("--allow-unmarked-buckets" in m for m in cm.output), 4)
+        self.assertTrue(any("move it out of --text-models" in m for m in cm.output))
 
     def test_nothing_servable_is_an_error(self):
         with self.assertLogs("eg2_server", "WARNING"), self.assertRaises(FileNotFoundError) as cm:
