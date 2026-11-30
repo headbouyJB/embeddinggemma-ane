@@ -4,13 +4,13 @@ Run [EmbeddingGemma-300M](https://ai.google.dev/gemma/docs/embeddinggemma) on th
 
 The build is a set of fixed-length Core ML models ("buckets"). A small router pads each input to the smallest bucket that fits and passes an attention mask. Three graph rewrites stop the ANE from losing precision. Each one is exact in real arithmetic.
 
-This repo has the conversion and benchmark scripts, and a small OpenAI-compatible embeddings server ([Server](#server)). It contains **no weights and no converted models**: you download the weights yourself under the Gemma terms (see [Licence](#licence)) and build the models locally.
+This repo has the conversion and benchmark scripts, and a small OpenAI-compatible embeddings server ([Server](#server)). It contains **no weights and no converted models**: you download the weights yourself (EmbeddingGemma-300M under the Gemma terms, see [Licence](#licence); EmbeddingGemma 2 under Apache 2.0, see [`eg2/README.md`](eg2/README.md#licence)) and build the models locally.
 
 ## EmbeddingGemma 2
 
 [`eg2/`](eg2/README.md) applies the same approach to [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2), for text, images and mixed text+image inputs, with its own server. In short, on the M4 Pro below:
 - **Text:** 14 buckets up to 4,096 tokens. Fidelity to fp32 is chunks min 0.999995 and queries min 0.999993 (llama.cpp b12774 Q8_0: 0.999889 / 0.999947). Throughput is 13,584 tok/s on the first 64 chunks, against 10,763 for llama.cpp Q8_0, and a query takes 3.41 ms. The only fp16 fix needed is the written-out GELU.
-- **The 2,048-token bucket is wrong on the ANE** (chunks min 0.956) while correct on the CPU and GPU, so every bucket is validated on the ANE at build time and 2048 is never built or served.
+- **The 2,048-token bucket is wrong on the ANE** (chunks min 0.956) while correct on the CPU and GPU, so every bucket is validated on the ANE at build time, and 2048 is not built by default (`ALLOW_2048=1` builds it for the repro) and never served.
 - **Images:** the vision tower runs on the ANE as 4 stage packages at 0.42 s per image, with fidelity min 0.999947 (images with the document prompt) and 0.999936 (mixed). Text queries wait about 49 ms (p50) while images are being embedded; vision on the GPU avoids that at the cost of GPU time and memory.
 
 See [`eg2/README.md`](eg2/README.md) for the results, commands, API and known issues.
@@ -359,4 +359,4 @@ The code is Apache-2.0 (`LICENSE`). `NOTICE` lists the parts that come from else
 - a modified coremltools function (BSD-3-Clause);
 - the excerpts in `data/corpus.json`, each under the licence of its source (`data/THIRD_PARTY.md`).
 
-The EmbeddingGemma weights are not included. They are under the [Gemma Terms of Use](https://ai.google.dev/gemma/terms) and the [Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy). The Core ML models you build are derived from them, so if you share those models, the Gemma terms apply.
+The EmbeddingGemma-300M weights are not included. They are under the [Gemma Terms of Use](https://ai.google.dev/gemma/terms) and the [Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy). The Core ML models you build are derived from them, so if you share those models, the Gemma terms apply. (EmbeddingGemma 2 is licensed differently, under Apache 2.0: see [`eg2/README.md`](eg2/README.md#licence).)

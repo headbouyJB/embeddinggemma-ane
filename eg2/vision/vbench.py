@@ -1,5 +1,5 @@
 """Vision speed + batch validation. Fresh process per call so load time = first/cached load.
-usage: vbench.py CU PKG.mlmodelc B OUT.json [--ref-cu CPU_ONLY] [--reps 3]
+usage: vbench.py CU PKG.mlmodelc B OUT.json [--ref-cu=CPU_ONLY] [--reps=3] [--resize=torch|pil]   (flags use the = form)
 - load time; warm predict latency at batch B (median over reps x batches)
 - images/s: vision only, and end to end (decode + resize + fill + vision + text bucket) for the 21 test images
 - batch check: every slot of a B-batch vs the same image alone in slot 0 (same package, same CU) and vs --ref-cu"""
@@ -13,17 +13,19 @@ from tokenizers import Tokenizer
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 fl = dict((a.split("=", 1) + [""])[:2] for a in sys.argv[1:] if a.startswith("--"))
 CUN, P, B, OUT = args[0], args[1], int(args[2]), args[3]
-CU = getattr(ct.ComputeUnit, CUN); reps = int(fl.get("--reps", 3))
+CU = getattr(ct.ComputeUnit, CUN); reps = int(fl.get("--reps", 3)); RS = fl.get("--resize") or "torch"   # image resize backend
+if RS not in ("torch", "pil"): sys.exit(f"--resize must be torch or pil, got {RS!r} (use the --resize=pil form)")
+if any(a in ("--resize", "--ref-cu", "--reps") for a in sys.argv[1:]): sys.exit("flags take the = form, e.g. --resize=pil")
 W = os.path.join(ROOT, "weights"); post = np.load(os.path.join(W, "vision_pos_f32.npy"), mmap_mode="r")
 table = np.load(os.path.join(W, "embed_f16.npy"), mmap_mode="r"); tk = Tokenizer.from_file(os.path.join(W, "tokenizer.json"))
-res = {"cu": CUN, "pkg": os.path.basename(P), "B": B}
+res = {"cu": CUN, "pkg": os.path.basename(P), "B": B, "resize": RS}
 t0 = time.perf_counter(); m = ct.models.CompiledMLModel(P, compute_units=CU); res["load_s"] = time.perf_counter() - t0
 buf = MM.new_vision_buffers(B)
 files = K.images()
 pre = []
 t0 = time.perf_counter()
 for f in files:
-    pre.append(MM.preprocess(MM.decode(open(os.path.join(K.DATA, f), "rb").read()), "torch"))
+    pre.append(MM.preprocess(MM.decode(open(os.path.join(K.DATA, f), "rb").read()), RS))
 res["preprocess_ms_per_image"] = (time.perf_counter() - t0) / len(files) * 1000
 # batch slot validation
 def run(batch):
@@ -76,7 +78,7 @@ raw = [open(os.path.join(K.DATA, f), "rb").read() for f in files]
 t0 = time.perf_counter()
 for _ in range(reps):
     for i in range(0, len(raw), B):
-        chunk = [MM.preprocess(MM.decode(r), "torch") for r in raw[i:i + B]]
+        chunk = [MM.preprocess(MM.decode(r), RS) for r in raw[i:i + B]]
         softs = run(chunk)
         for s in softs:
             text_vec(tk.encode(MM.render([("text", K.DP), ("image", 0)], [len(s)])).ids, [s])

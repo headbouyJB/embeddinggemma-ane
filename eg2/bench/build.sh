@@ -19,6 +19,7 @@ for S in "$@"; do
   fi
   [ -d $OUT/eg2-$S.mlmodelc ] && { echo "$S: $OUT/eg2-$S.mlmodelc exists, skipped"; continue; }
   t0=$(date +%s)
+  rm -f results/conv-$S.log results/conv-$S.rsspeak results/valid-$S.log results/compile-$S.log   # a stale log can never pass a new bucket
   if ! bench/guard.sh conv-$S bench/to.sh $TL ../venv/bin/python bench/convert.py pkg/b/eg2-$S.mlpackage $S $FLAGS > /dev/null || ! grep -q saved results/conv-$S.log; then
     echo "$S convert failed/timeout $(date -u +%T)" | tee -a results/build-failed.txt; rm -rf pkg/b/eg2-$S.mlpackage; continue; fi
   if ! bench/to.sh $TL ../venv/bin/python bench/compile.py pkg/b/eg2-$S.mlpackage pkg/b/eg2-$S.mlmodelc > results/compile-$S.log 2>&1; then

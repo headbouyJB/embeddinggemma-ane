@@ -10,10 +10,12 @@ Model weights (not included)
 
 EmbeddingGemma 2 weights (not included)
   eg2/ converts google/embeddinggemma-2 (Hugging Face, revision 914f7f89142e33e77833254d9c9b90c3cef7303b), which you
-  download yourself (eg2/bench/prepare_weights.py). Those weights are provided under the Gemma Terms of Use
-  (https://ai.google.dev/gemma/terms) and the Gemma Prohibited Use Policy (https://ai.google.dev/gemma/prohibited_use_policy).
-  The files that script writes (weights/), the reference vectors, and the .mlpackage / .mlmodelc files you build are
-  derived from the weights; if you share them, the Gemma terms apply to them.
+  download yourself (eg2/bench/prepare_weights.py). Per its model card at that revision, those weights are under the
+  Apache License 2.0 (license: apache-2.0; the card links Google's Gemma 4 licence page,
+  https://ai.google.dev/gemma/docs/gemma_4_license), and the card says deployments must adhere to the Gemma Prohibited
+  Use Policy (https://ai.google.dev/gemma/prohibited_use_policy). The files that script writes (weights/), the
+  reference vectors, and the .mlpackage / .mlmodelc files you build are derived from those Apache-2.0 weights; if you
+  share them, keep Google's licence and attribution notices with them.
 
 coremltools (BSD-3-Clause)
   bench/convert.py, eg2/bench/convert.py and eg2/vision/convert_vision.py contain _cast_fixed, a modified copy of the _cast function in

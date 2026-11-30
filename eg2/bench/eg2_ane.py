@@ -72,7 +72,7 @@ def t(name, x):
 
 def hf_dir():
     """local snapshot directory of the model: EG2_HF if it is a directory, else the pinned revision of
-    google/embeddinggemma-2 from the Hugging Face cache (downloaded on first use; accept the Gemma terms first)."""
+    google/embeddinggemma-2 from the Hugging Face cache (downloaded on first use; not gated)."""
     if os.path.isdir(HF):
         return HF
     from huggingface_hub import snapshot_download

@@ -28,6 +28,6 @@ lcpp)
   for i in $(seq 1 60); do curl -sf http://127.0.0.1:$PORT/health >/dev/null && break; sleep 1; done
   ( peak=0; while kill -0 $SPID 2>/dev/null; do r=$(ps -o rss= -p $SPID | tr -d ' '); [ -n "$r" ] && [ "$r" -gt "$peak" ] && peak=$r && echo "$peak" > results/mini-lcpp.rsskb; sleep 0.5; done ) &
   bench/gpu_sample.sh results/mini-lcpp.gpu bench/to.sh 900 nice -n 10 $PY -I bench/lcpp_bench.py $PORT results/mini-lcpp
-  echo "server peak RSS GB: $(echo "scale=2; $(cat results/mini-lcpp.rsskb)/1048576" | bc)" ;;
+  echo "server peak RSS GB: $(awk '{printf "%.2f", $1*1024/1e9}' results/mini-lcpp.rsskb)" ;;   # ps rss is KiB; GB = 1e9 bytes, as ru_maxrss in ane_bench.py
 *) echo "usage: bench/mini_run.sh first|router|idle|lcpp"; exit 2 ;;
 esac

@@ -2,9 +2,10 @@
 
 usage (from eg2/): ../venv/bin/python bench/prepare_weights.py
   The model comes from EG2_HF (a local snapshot directory) or, if that is unset, from the Hugging Face cache at the
-  pinned revision (bench/eg2_ane.py: HF_REPO, HF_REV), downloaded on first use. Read and accept the Gemma terms first.
+  pinned revision (bench/eg2_ane.py: HF_REPO, HF_REV), downloaded on first use (not gated; HF_TOKEN optional,
+  for rate limits only). The model card gives the licence as Apache 2.0; see eg2/README.md, Licence.
 
-Writes (nothing here is committed to git; all of it is derived from the Gemma weights):
+Writes (nothing here is committed to git; all of it is derived from the Apache-2.0 EG2 weights):
   weights/eg2-text.safetensors    the text backbone: every language_model.* tensor, prefix removed, bf16 as stored
   weights/tokenizer.json          the model's tokenizer, copied
   weights/embed_f16.npy           embed_tokens as fp16 [262144, 512] (the rows the client gathers for the text buckets)

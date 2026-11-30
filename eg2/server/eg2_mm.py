@@ -14,6 +14,8 @@ BOI_S, IMG_S, EOI_S = "<|image>", "<|image|>", "<image|>"
 IMG_ID = 258880
 INV_FREQ = (1.0 / (100.0 ** (np.arange(0, 32, 2, dtype=np.float32) / 32))).astype(np.float32)   # 16
 MAX_DECODE_PIXELS = 64_000_000     # refuse decompression bombs before decoding
+# the only decoders Pillow may use: never EPS (which runs Ghostscript) or any other plugin
+IMAGE_FORMATS = ("PNG", "JPEG", "WEBP", "GIF", "BMP", "TIFF")
 
 
 class ImageError(ValueError):
@@ -41,12 +43,14 @@ def decode(data):
     """bytes -> PIL RGB image (transparency composited on white, as transformers' convert_to_rgb)."""
     from PIL import Image
     try:
-        im = Image.open(io.BytesIO(data))
+        im = Image.open(io.BytesIO(data), formats=IMAGE_FORMATS)
         if im.width * im.height > MAX_DECODE_PIXELS:
             raise ImageError(f"image is {im.width}x{im.height}; the limit is {MAX_DECODE_PIXELS} pixels")
         im.load()
     except ImageError:
         raise
+    except Image.UnidentifiedImageError:
+        raise ImageError(f"cannot decode image: not one of the accepted formats {', '.join(IMAGE_FORMATS)}") from None
     except Exception as e:  # noqa: BLE001 - any decoder failure is a client error
         raise ImageError(f"cannot decode image: {type(e).__name__}: {e}") from None
     if im.width < 1 or im.height < 1:
@@ -61,7 +65,10 @@ def decode(data):
 def resize_u8(im, backend="torch"):
     """PIL RGB -> uint8 [th, tw, 3] at the processor's target size (multiples of 48, <= 2520 patches).
     backend 'torch': torch uint8 bicubic antialias resize = what ST's default (torchvision) processor does, bit-exact.
-    backend 'pil'  : PIL BICUBIC (transformers' PIL-backend recipe); up to 2/255 off on <0.3% of pixels, cos >= 0.99996."""
+    backend 'pil'  : PIL BICUBIC (transformers' PIL-backend recipe); up to 2/255 off on <0.3% of pixels. Per image in
+                     the fp32 port that cost up to 4e-5 cosine (>= 0.99996); through the served ANE chain on the M4 mini,
+                     mixed text+image inputs dropped to min 0.99985 with 'pil' vs 0.99994 with 'torch'. The published
+                     fidelity figures assume 'torch'."""
     w, h = im.size
     th, tw = target_size(h, w)
     if (th, tw) == (h, w):

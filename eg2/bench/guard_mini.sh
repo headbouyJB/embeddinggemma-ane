@@ -9,13 +9,16 @@ F=$(fi_gb); echo "free+inactive GB before: $F"; awk -v f=$F 'BEGIN{exit !(f<4)}'
 TPID=$!
 tree() { local p=$1; echo $p; for c in $(ps -axo pid=,ppid= | awk -v P=$p '$2==P{print $1}'); do tree $c; done; }
 trap 'for p in $(tree $TPID); do kill $p 2>/dev/null; done' EXIT
-peak=0; minf=999
+KILLED=0; peak=0; minf=999
 while kill -0 $TPID 2>/dev/null; do
   r=0; for p in $(tree $TPID); do x=$(ps -o rss= -p $p 2>/dev/null | tr -d ' '); r=$((r + ${x:-0})); done
   [ "$r" -gt "$peak" ] && peak=$r
   f=$(fi_gb); awk -v f=$f -v m=$minf 'BEGIN{exit !(f<m)}' && minf=$f
-  if [ "$r" -gt 3000000 ] || awk -v f=$f 'BEGIN{exit !(f<3)}'; then echo "GUARD KILL free+inactive=$f GB rss_kb=$r" | tee -a "results/$LABEL.log"; for p in $(tree $TPID); do kill $p 2>/dev/null; done; break; fi
+  if [ "$r" -gt 3000000 ] || awk -v f=$f 'BEGIN{exit !(f<3)}'; then echo "GUARD KILL free+inactive=$f GB rss_kb=$r" | tee -a "results/$LABEL.log"; for p in $(tree $TPID); do kill $p 2>/dev/null; done; KILLED=1; break; fi
   sleep 0.5
 done
-wait $TPID 2>/dev/null
+wait $TPID 2>/dev/null; RC=$?
 printf "peak tree RSS GB: %.2f\nmin free+inactive GB: %s\n" $(echo "$peak/1048576" | bc -l) $minf | tee "results/$LABEL.rsspeak"
+# exit with the command's status (non-zero if the guard killed it; 2 if it never started for lack of memory)
+[ "$KILLED" = 1 ] && [ "$RC" = 0 ] && RC=137
+exit $RC

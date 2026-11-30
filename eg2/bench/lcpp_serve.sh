@@ -7,4 +7,4 @@ SPID=$!; trap 'kill $SPID 2>/dev/null; wait $SPID 2>/dev/null' EXIT
 for i in $(seq 1 60); do curl -sf http://127.0.0.1:$PORT/health >/dev/null && break; sleep 1; done
 ( peak=0; while kill -0 $SPID 2>/dev/null; do r=$(ps -o rss= -p $SPID | tr -d ' '); [ -n "$r" ] && [ "$r" -gt "$peak" ] && peak=$r && echo "$peak" > results/$LABEL.rsskb; sleep 0.5; done ) &
 nice -n 10 ../venv/bin/python -I bench/lcpp_bench.py $PORT results/$LABEL
-echo "server peak RSS GB: $(echo "scale=2; $(cat results/$LABEL.rsskb)/1048576" | bc)"
+echo "server peak RSS GB: $(awk '{printf "%.2f", $1*1024/1e9}' results/$LABEL.rsskb)"   # ps rss is KiB; GB = 1e9 bytes, as ru_maxrss in ane_bench.py

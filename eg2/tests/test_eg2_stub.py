@@ -167,6 +167,41 @@ class TestLazyVision(unittest.TestCase):
             v.stop(); v.join(5); t.stop(); t.join(5)
 
 
+class _Boom(BaseException):
+    """escapes the worker's per-request except Exception, as an unexpected fatal error would"""
+
+
+class TestWorkerFailures(unittest.TestCase):
+    def test_dead_vision_worker_fails_jobs_with_503_and_refuses_new_ones(self):
+        adm = A.Admission(8)
+        t = StubText(adm); v = StubVision(t, adm)
+
+        def boom():
+            raise _Boom("fatal")
+        v._load = boom
+        t.start(); v.start(); t.ready.wait(5)
+        try:
+            adm.acquire(); j = mk_job([[2, 7, 1]], 1); v.submit(j)
+            self.assertTrue(j.done.wait(5))
+            self.assertEqual(j.status, 503); self.assertIn("vision worker stopped", j.error)
+            v.join(5); self.assertFalse(v.is_alive()); self.assertIn("fatal", v.failed)
+            with self.assertRaises(A.ShuttingDown):
+                v.submit(mk_job([[2, 7, 1]], 1))
+            self.assertEqual(adm.outstanding, 0)
+            adm.acquire(); j = mk_job([[2, 9, 1]]); t.submit(j, "high"); self.assertTrue(j.done.wait(5))   # text still works
+        finally:
+            t.stop(); t.join(5)
+
+    def test_submit_after_stop_is_refused(self):
+        adm = A.Admission(8)
+        t = StubText(adm); v = StubVision(t, adm); t.start(); v.start(); t.ready.wait(5)
+        v.stop(); v.join(5); t.stop(); t.join(5)
+        with self.assertRaises(A.ShuttingDown):
+            t.submit(mk_job([[2, 9, 1]]), "high")
+        with self.assertRaises(A.ShuttingDown):
+            v.submit(mk_job([[2, 7, 1]], 1))
+
+
 class TestShutdown(unittest.TestCase):
     def test_drain_finishes_image_and_text_requests(self):
         adm = A.Admission(8)
@@ -299,6 +334,51 @@ class TestHTTPStub(unittest.TestCase):
         self.assertEqual(st, 200, out)
         d = json.loads(out)
         self.assertEqual((len(d["data"]), len(d["data"][0]["embedding"]), d["usage"]["images"]), (2, 128, 1))
+
+    def multipart(self, parts, bnd="XbOuNdArYx"):
+        body = b"".join(b"--" + bnd.encode() + b"\r\n" + h + d + b"\r\n" for h, d in parts) + b"--" + bnd.encode() + b"--\r\n"
+        return self.req("POST", "/v1/embeddings", raw=body, headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
+
+    def test_multipart_max_inputs(self):
+        field = (b'Content-Disposition: form-data; name="input"\r\n\r\n', b"x")
+        st, body = self.multipart([field] * 65)   # stub --max-inputs is 64
+        self.assertEqual(st, 400, body); self.assertIn("--max-inputs", body)
+        st, body = self.multipart([field] * 64)
+        self.assertEqual(st, 200, body)
+
+    def test_non_utf8_form_field_is_400(self):
+        for name in (b"input", b"prompt", b"dimensions"):
+            st, body = self.multipart([(b'Content-Disposition: form-data; name="' + name + b'"\r\n\r\n', b"\xff\xfe\xc3"),
+                                       (b'Content-Disposition: form-data; name="input"\r\n\r\n', b"ok")])
+            self.assertEqual(st, 400, (name, body)); self.assertIn("UTF-8", body)
+
+    def test_deeply_nested_json_is_400(self):
+        raw = '{"input": ' + "[" * 200000 + "]" * 200000 + "}"
+        st, body = self.req("POST", "/v1/embeddings", raw=raw)
+        self.assertEqual(st, 400, body[:200]); self.assertIn("not valid JSON", body)
+
+    def test_eps_and_unknown_formats_are_400(self):
+        eps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\nnewpath 0 0 moveto 10 10 lineto stroke\nshowpage\n"
+        for data in (eps, b"\x00\x01\x02 not any image format"):
+            st, body = self.req("POST", "/v1/embeddings", {"input": {"image": b64(data)}})
+            self.assertEqual(st, 400, body); self.assertIn("accepted formats", body)
+
+    def test_unexpected_error_is_500_and_slot_is_held_during_decode(self):
+        seen = []
+        orig = self.H._build_items
+
+        def broken(handler, raw_items, prompt):
+            seen.append(self.adm.outstanding)   # the request slot is taken before images are decoded
+            raise RuntimeError("unexpected")
+        self.H._build_items = broken
+        try:
+            st, body = self.req("POST", "/v1/embeddings", {"input": "x"})
+        finally:
+            self.H._build_items = orig
+        self.assertEqual(st, 500, body); self.assertIn("internal error", body)
+        self.assertEqual(seen, [1])
+        wait_for(lambda: self.adm.outstanding == 0)
+        self.assertEqual(self.req("POST", "/v1/embeddings", {"input": "x"})[0], 200)
 
     def test_too_many_tokens_is_400(self):
         st, body = self.req("POST", "/v1/embeddings", {"input": "word " * 1200})

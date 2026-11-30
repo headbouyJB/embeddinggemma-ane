@@ -66,7 +66,7 @@ class Item:
 
 class Job:
     __slots__ = ("items", "order", "pos", "out", "done", "error", "t_queued", "t_start", "padded", "img_queue",
-                 "n_images", "t_vision")
+                 "n_images", "t_vision", "status")
 
     def __init__(self, items):
         self.items = items
@@ -80,6 +80,7 @@ class Job:
         self.img_queue = collections.deque((i, j) for i, it in enumerate(items) for j in range(len(it.images)))
         self.n_images = len(self.img_queue)
         self.t_vision = 0.0
+        self.status = 500   # HTTP status if error is set (503 when a worker stopped)
 
 
 class Admission:
@@ -123,7 +124,8 @@ class TextWorker(threading.Thread):
         self.buckets = sorted(self.paths); self.max_len = self.buckets[-1]
         self.table_path = table_path
         self.models = {}; self.loaded = 0; self.load_s = None; self.predict_s = 0.0
-        self.depth = {"high": 0, "low": 0}
+        self.depth = {"high": 0, "low": 0}   # updated under self.lock (read without it for /metrics)
+        self.lock = threading.Lock(); self.closed = False
         self.busy = None   # multiprocessing Event shared with the vision child: set while the HIGH lane has work
 
     def run(self):
@@ -178,7 +180,8 @@ class TextWorker(threading.Thread):
         return job.error is not None or job.pos >= len(job.order)
 
     def _finish(self, job, lane):
-        self.depth[lane] -= 1
+        with self.lock:
+            self.depth[lane] -= 1
         job.done.set()
         self.adm.release()
 
@@ -218,16 +221,24 @@ class TextWorker(threading.Thread):
                 drain()
                 lanes[lane].append(job)
             if self.busy is not None and not lanes["high"] and self.q.empty():
-                self.busy.clear()   # (submit puts before it sets, so a new HIGH job is never missed)
+                # Not atomic with submit(): a submit between the empty() check and clear() can lose its set(). The
+                # gate is only a priority hint for the vision child, so the only effect is one missed hint.
+                self.busy.clear()
 
     def submit(self, job, lane):
-        self.depth[lane] += 1
-        self.q.put((lane, job))
+        """queue a job; raises ShuttingDown once stop() has been called (the job would never run)."""
+        with self.lock:
+            if self.closed:
+                raise ShuttingDown()
+            self.depth[lane] += 1
+            self.q.put((lane, job))
         if lane == "high" and self.busy is not None:
             self.busy.set()
 
     def stop(self):
-        self.q.put(None)
+        with self.lock:
+            self.closed = True
+            self.q.put(None)
 
 
 class VisionWorker(threading.Thread):
@@ -239,6 +250,8 @@ class VisionWorker(threading.Thread):
         self.q = queue.Queue()
         self.model = None; self.state = "unloaded"; self.loads = 0; self.unloads = 0; self.last_load_s = None
         self.predict_s = 0.0; self.images = 0; self.depth = 0; self.pid = None; self.yield_max_s = yield_max_s
+        self.lock = threading.Lock(); self.closed = False; self.failed = None
+        self.active = collections.deque(); self.current = None
         if text is not None and len(MM.vision_paths(model_path or "")) > 1:
             import multiprocessing as mp
             text.busy = mp.get_context("spawn").Event()
@@ -282,7 +295,40 @@ class VisionWorker(threading.Thread):
         it.images[j] = None   # free the patches
 
     def run(self):
-        active = collections.deque(); stop_seen = False; last_work = time.monotonic()
+        try:
+            self._run()
+        except BaseException as e:  # noqa: BLE001 - never die silently: fail what is queued, refuse new work
+            log.exception("vision worker stopped")
+            self.failed = f"{type(e).__name__}: {e}"
+            self.fail_all("the vision worker stopped; retry later")
+            try:
+                if self.model is not None:
+                    self.model.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def fail_all(self, message):
+        """fail every job the worker holds or has queued (called from its own thread, or by the main loop once the
+        thread is dead), with status 503; later submits raise ShuttingDown."""
+        with self.lock:
+            self.closed = True
+            jobs = list(self.active); self.active.clear()
+            if self.current is not None:
+                jobs.append(self.current); self.current = None
+            while True:
+                try:
+                    x = self.q.get_nowait()
+                except queue.Empty:
+                    break
+                if x is not None:
+                    jobs.append(x)
+            for job in jobs:
+                if not job.done.is_set():
+                    job.error, job.status = message, 503
+                    self.depth -= 1; job.done.set(); self.adm.release()
+
+    def _run(self):
+        active = self.active; stop_seen = False; last_work = time.monotonic()
         while True:
             if not active:
                 if stop_seen:
@@ -295,7 +341,11 @@ class VisionWorker(threading.Thread):
                 try:
                     x = self.q.get(timeout=timeout)
                 except queue.Empty:
-                    self._unload(f"{self.idle_s:.0f} s idle"); continue
+                    try:
+                        self._unload(f"{self.idle_s:.0f} s idle")
+                    except Exception:  # noqa: BLE001 - a failed close must not stop the worker
+                        log.exception("vision unload failed"); self.model = None; self.state = "unloaded"
+                    continue
                 if x is None:
                     stop_seen = True; continue
                 active.append(x)
@@ -308,7 +358,7 @@ class VisionWorker(threading.Thread):
                     stop_seen = True
                 else:
                     active.append(x)
-            job = active.popleft()
+            job = active.popleft(); self.current = job
             try:
                 if self.model is None:
                     self._load()
@@ -329,21 +379,35 @@ class VisionWorker(threading.Thread):
                     stop_seen = True
                 else:
                     active.append(x)
-            if job.error is not None:
-                self.depth -= 1; job.done.set(); self.adm.release()
-            elif job.img_queue:
-                active.append(job)
-            else:
-                self.depth -= 1
+            self.current = None
+            if job.error is None and not job.img_queue:
                 job.t_start = None   # the text stage measures its own start
-                self.text.submit(job, "low")
+                try:
+                    self.text.submit(job, "low")
+                    with self.lock:
+                        self.depth -= 1
+                    continue
+                except ShuttingDown:
+                    job.error, job.status = "the server is shutting down", 503
+            if job.error is not None:
+                with self.lock:
+                    self.depth -= 1
+                job.done.set(); self.adm.release()
+            else:
+                active.append(job)
 
     def submit(self, job):
-        self.depth += 1
-        self.q.put(job)
+        """queue a job; raises ShuttingDown after stop() or once the worker has failed."""
+        with self.lock:
+            if self.closed:
+                raise ShuttingDown()
+            self.depth += 1
+            self.q.put(job)
 
     def stop(self):
-        self.q.put(None)
+        with self.lock:
+            self.closed = True
+            self.q.put(None)
 
 
 class Metrics:
@@ -513,22 +577,32 @@ class Handler(BaseHTTPRequestHandler):
                     raise BadInput(f"uploaded file {fname or name!r} is empty")
                 items.append([("image", data)])
             elif name == "input":
-                t = data.decode("utf-8")
+                t = self._utf8(data, "input")
                 if not t:
                     raise BadInput("an 'input' text field is empty")
                 items.append([("text", t)])
             elif name in ("prompt", "encoding_format", "model"):
-                req[name] = data.decode("utf-8")
+                req[name] = self._utf8(data, name)
             elif name == "dimensions":
+                txt = self._utf8(data, name)
                 try:
-                    req[name] = int(data.decode())
+                    req[name] = int(txt)
                 except ValueError:
                     raise BadInput("'dimensions' must be an integer", "dimensions") from None
             else:
                 raise BadInput(f"unknown form field {name!r}", None)
+            if len(items) > self.cfg.max_inputs:
+                raise BadInput(f"the form has more than {self.cfg.max_inputs} inputs (--max-inputs)")
         if not items:
             raise BadInput("the form has no file or 'input' parts")
         return req, items
+
+    @staticmethod
+    def _utf8(data, field):
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise BadInput(f"form field {field!r} is not valid UTF-8", field) from None
 
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/")
@@ -536,6 +610,19 @@ class Handler(BaseHTTPRequestHandler):
             self._drain()
             return self._error(404, f"no route for POST {path}", "other")
         path = "/v1/embeddings"
+        try:
+            self._post(path)
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as e:  # noqa: BLE001 - any unexpected failure is a 500, never a dropped connection
+            log.exception("POST failed")
+            self.close_connection = True
+            try:
+                self._error(500, f"internal error: {type(e).__name__}", path, etype="server_error")
+            except OSError:
+                pass
+
+    def _post(self, path):
         t0 = time.perf_counter()
         body = self._read_body(path)
         if body is None:
@@ -546,8 +633,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 try:
                     req = json.loads(body)
-                except (ValueError, UnicodeDecodeError) as e:
-                    return self._error(400, f"body is not valid JSON: {e}", path)
+                except (ValueError, UnicodeDecodeError, RecursionError) as e:
+                    return self._error(400, f"body is not valid JSON: {type(e).__name__}: {e}", path)
                 if not isinstance(req, dict):
                     return self._error(400, "body must be a JSON object", path)
                 inp = req.get("input")
@@ -574,17 +661,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadInput("this server was started without a vision model (--vision-model)")
             if n_img > self.cfg.max_images:
                 raise BadInput(f"the request has {n_img} images; the limit is {self.cfg.max_images} (--max-images)")
-            if not self.text.ready.is_set():
-                return self._error(503, f"loading text models ({self.text.loaded}/{len(self.text.buckets)}); poll GET /health",
-                                   path, etype="server_error")
-            items = self._build_items(raw_items, prompt)
         except BadInput as e:
             return self._error(400, str(e), path, e.param)
-        except MM.ImageError as e:
-            return self._error(400, str(e), path, "input")
-        job = Job(items)
+        if not self.text.ready.is_set():
+            return self._error(503, f"loading text models ({self.text.loaded}/{len(self.text.buckets)}); poll GET /health",
+                               path, etype="server_error")
+        if n_img and self.vision.failed:
+            return self._error(503, f"the vision worker stopped ({self.vision.failed}); image requests cannot be served",
+                               path, etype="server_error")
         self.metrics.enter(1)
+        held = False
         try:
+            # take the request slot BEFORE decoding and resizing images, so --max-queue also bounds that memory
             try:
                 self.adm.acquire()
             except queue.Full:
@@ -593,12 +681,28 @@ class Handler(BaseHTTPRequestHandler):
             except ShuttingDown:
                 self.close_connection = True
                 return self._error(503, "the server is shutting down", path, etype="server_error")
-            if job.n_images:
-                self.vision.submit(job)
-            else:
-                self.text.submit(job, "high")
+            held = True
+            try:
+                items = self._build_items(raw_items, prompt)
+            except BadInput as e:
+                return self._error(400, str(e), path, e.param)
+            except MM.ImageError as e:
+                return self._error(400, str(e), path, "input")
+            job = Job(items)
+            try:
+                if job.n_images:
+                    self.vision.submit(job)
+                else:
+                    self.text.submit(job, "high")
+            except ShuttingDown:
+                self.close_connection = True
+                return self._error(503, "the server is shutting down" if not (job.n_images and self.vision.failed)
+                                   else "the vision worker stopped; retry later", path, etype="server_error")
+            held = False   # the workers release the slot from here on
             self._reply(job, dims, fmt, model, path, t0)
         finally:
+            if held:
+                self.adm.release()
             self.metrics.enter(-1)
 
     def _build_items(self, raw_items, prompt):
@@ -626,6 +730,8 @@ class Handler(BaseHTTPRequestHandler):
     def _reply(self, job, dims, fmt, model, path, t0):
         job.done.wait()
         if job.error:
+            if job.status == 503:
+                return self._error(503, job.error, path, etype="server_error")
             return self._error(500, f"inference failed: {job.error}", path, etype="server_error")
         V = job.out
         if dims is not None and dims != V.shape[1]:
@@ -735,6 +841,10 @@ def main(argv=None):
     while not stop.wait(0.5):
         if text.failed or not text.is_alive():
             log.error("text worker stopped: %s", text.failed or "exited"); httpd.shutdown(); return 1
+        if vision and not vision.is_alive():
+            if not vision.failed:
+                vision.failed = "exited"; log.error("vision worker stopped; image requests now get 503")
+            vision.fail_all("the vision worker stopped; retry later")   # anything queued after it died
     with adm.lock:
         adm.stopping = True
     if not text.ready.is_set():
