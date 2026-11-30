@@ -17,7 +17,7 @@ Every command here runs from this directory (`eg2/`), with the repo's venv at `.
 
 For running the server only. The benchmarks and the research behind it are under [Reproduce](#reproduce).
 
-You need an Apple silicon Mac, Python 3.12 (`python3.12` on the PATH, for example from Homebrew), about 16 GB of RAM for the build (the server itself needs about 1 GB), and the disk space under [Times, memory and disk](#times-memory-and-disk). Nothing here needs `sudo` or installs anything outside the clone.
+You need an Apple silicon Mac, Python 3.12 (`python3.12` on the PATH, for example from Homebrew), about 16 GB of RAM for the build (the server itself needs about 1 GB), and the disk space under [Times, memory and disk](#times-memory-and-disk). Nothing here needs `sudo`; everything lands in the clone, except the model download, which goes to the Hugging Face cache (`~/.cache/huggingface` unless `HF_HOME` says otherwise).
 
 ```sh
 git clone https://github.com/headbouyJB/embeddinggemma-ane.git
@@ -42,6 +42,7 @@ bench/lock.sh bench/build.sh 64 384 512 640 768 896 1024 1152 1280 1536
 bench/lock.sh bench/build.sh 1792 2304 3072 4096
 
 # 5. Optional, for images: test images, their fp32 reference, the vision packages, then the check on the ANE
+#    (its last line must say "CHECK ok"; only then serve the vision packages)
 ../venv/bin/python vision/make_images.py
 bench/guard.sh ref-mm ../venv/bin/python vision/ref_mm.py results/vision-ref
 bench/lock.sh vision/build_vision.sh
@@ -78,7 +79,7 @@ To run it as a login service, see `../deploy/com.example.embeddinggemma2-ane.pli
 - **Dimensions:** 768 by default; `"dimensions": 512`, `256` or `128` gives the Matryoshka sizes (truncated and renormalised). Use the same size for indexing and queries.
 - **Vectors are L2-normalised**, so cosine similarity and dot product are the same.
 - **Security:** it listens on `127.0.0.1` only, with no authentication and no TLS. Do not expose it with `--host` without something in front of it.
-- **Startup:** the first start after a build loads each bucket from the cache that step 4's check filled; poll `/health` until it returns 200 before sending work. Keep the server running: a new machine or a new build compiles each bucket for the ANE again on its first load (about 4 minutes for all 14 on an M4 Pro).
+- **Startup:** poll `/health` until it returns 200 before sending work. The first start can compile buckets for the ANE again even though step 4's check already loaded them: in the fresh-clone run below, 8 of the 14 buckets came from the cache and 6 (1280 and up) compiled again, so the first start took 154 s. After that a restart took 4.0 s. Keep the server running.
 
 Example for [qmd](https://github.com/tobi/qmd)-style configs that name a remote embedder by URL and model (the key names depend on your client):
 
@@ -89,16 +90,24 @@ models:
     format: embeddinggemma    # the client adds the prefixes; the server adds none
 ```
 
+This exact setup was tested with a qmd build that has `embedOptions` (a fork; upstream qmd sends raw text to remote embedders): 256 public chunks from `../data/corpus.json` indexed as 266 qmd chunks in 14 s, and each of the 10 corpus queries had a related chunk in its top 3. By our reading the first hit was on topic for 7; for "license terms for redistribution" it was a badge-heavy README chunk (the MIT licence text came second), for "streaming response parser" an argument-parser chunk, and for "how to run tests" a code-style note. This is a smoke test, not a retrieval benchmark. qmd's plain `vsearch` and `query` also expand the query with a local GGUF model; the test used its structured `vec:` / `lex:` queries with `--no-rerank`, which need only the embedder.
+
 ### Times, memory and disk
 
-From the README's earlier runs on the M4 Pro (24 GB), not a fresh-clone measurement:
+Measured by following this quick start literally in a fresh clone on the MacBook Pro below (M4 Pro, 24 GB, macOS 27.2.1, 2026-11-30), with the Hugging Face cache in a new, empty directory:
 
-| step | time | peak memory | disk |
+| step | wall time | peak memory | disk |
 |---|---|---|---|
-| 3. reference vectors | about 25 s of encoding | 7.4 GB | small |
-| 4. text buckets, each | 27–37 s for 64–1280 (73 s just to convert 4096), plus the ANE check | 3.2–6.4 GB for 64–1280, 8.3 GB for 4096 | 2.6 GB for the ten up to 1536, 3.8 GB for all 14 |
-| 5. vision packages | about 8–9 s per stage to convert | 3.3–4.4 GB per stage | 290 MB + 63 MB |
-| 6. server | first load from the cache: about 5 s for 14 buckets | 0.85 GB (+ 0.54 GB for the vision child) | – |
+| 1. venv + pip install | 35 s (pip's download cache was already warm; a cold install also downloads the wheels, not timed here) | – | 1.2 GB (`../venv`) |
+| 2. weights | 63 s (57 s of it the download) | – | 1.4 GB Hugging Face cache + 1.2 GB `weights/` |
+| 3. reference vectors | 39 s | 6.6 GB | small |
+| 4. the ten buckets up to 1536 | 10 min 50 s (37–93 s per bucket, check included) | 3.3–7.0 GB | 2.6 GB (`pkg/c/`) |
+| 4. the long buckets 1792, 2304, 3072, 4096 | 11 min 34 s (112, 132, 182, 268 s) | 7.2–8.9 GB | 3.8 GB for all 14 |
+| 5. images, references, vision packages, check | 2 s + 46 s + 74 s + 76 s | 4.4 GB (reference), 3.4–3.5 GB per stage, 7.1 GB for the single package | 581 MB `pkg/v/` (the 4 stages are 290 MB; the single package, for `--vision-cu gpu`, another 290 MB) + 514 MB `results/vision-ref/` (only the check reads it; delete it afterwards if you like) |
+| 6. first server start | 154 s (8 buckets cached, 6 compiled again) | 0.69 GB server + 0.58 GB vision child | – |
+| 6. later restarts | 4.0 s | 0.35 GB right after start, text only | – |
+
+All 14 buckets passed the ANE check (docs min 0.999990–0.999995, queries min 0.999993), and the image check printed `CHECK ok` (min 0.999936, the same figures as under [Results: images](#results-images-and-mixed-inputs)). Everything together took about 8.6 GB of disk (7.2 GB in the clone plus 1.4 GB of Hugging Face cache). Served vectors from this fresh build were bit-identical to those of the build behind the results below, for text, a 3,089-token document, images and mixed inputs.
 
 ## Results: text
 
