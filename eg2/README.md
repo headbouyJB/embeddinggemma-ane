@@ -59,6 +59,25 @@ bench/to.sh 900 bench/gpu_sample.sh results/lcpp-eg2-q8.gpu bench/lcpp_serve.sh 
 
 In zsh, write bucket lists out as above: an unquoted `$VAR` does not word-split there.
 
+### Mac mini, Apple M4, 16 GB, macOS 27.2 (2026-11-30)
+
+ANE: 12 buckets (64 … 1536, 2304, 4096; no 2048), built on the MacBook and copied over unchanged. llama.cpp: the same b12774 build and GGUF, through the same client. One process at a time, under `nice -n 10` and `bench/guard_mini.sh`, with a time limit on every load.
+
+| | ANE, 12 buckets, `CPU_AND_NE` | llama.cpp b12774 Q8_0 |
+|---|---|---|
+| first 64 chunks, one at a time | **11,835 tok/s** (19.9 chunks/s), padding +11% | 5,621 tok/s (9.4 chunks/s) |
+| all 256 chunks | **10,988 tok/s** (16.9 chunks/s), padding +10% | 5,548 tok/s (8.5 chunks/s) |
+| 8 long docs, 1,700–8,000 tokens | **4,132 tok/s** (the 6,063- and 8,000-token docs truncated to 4,096: cosine 0.970) | 3,579 tok/s (not truncated; cosine ≥ 0.99989) |
+| one query, median / p90 | **4.99 / 5.06 ms** (in-process) | 9.44 / 10.72 ms (includes localhost HTTP) |
+| fidelity: chunks min, over 512 min, queries min | **0.999995, 0.999995, 0.999993** (the same as on the MacBook) | 0.999889, 0.999890, 0.999947 |
+| Matryoshka 512 / 256 / 128: chunks min | 0.999995 / 0.999996 / 0.999996 | 0.999894 / 0.999906 / 0.999933 |
+| peak RSS | 0.62 GB | 0.98 GB (server) |
+| GPU utilisation, mean | 8.4% (idle baseline on this mini: 8.8%) | 96.8% |
+
+On this mini the ANE build does about twice the throughput of llama.cpp Q8_0 on chunks, and a query takes about half the time, with the GPU left idle. Full-bucket latency: 5.0 ms (64), 37 ms (512), 90 ms (1024), 157 ms (1536), 320 ms (2304), 902 ms (4096). The first load compiled each bucket in 6.2 s (64) to 18.1 s (1536), 23.9 s (2304) and 40.5 s (4096), about 3.4 minutes for all 12; a cached load in a fresh process took 0.1 s per bucket. Every bucket's compute plan was the same as on the MacBook (2,839 ANE ops, 1 CPU cast).
+
+Commands, one step at a time: `bash bench/mini_run.sh first`, then `router`, `idle` and `lcpp` ([Reproduce](#reproduce) step 9).
+
 ### Full-bucket latency and first load (M4 Pro)
 
 | bucket (tokens) | 64 | 512 | 1024 | 1536 | 1792 | 2048 | 2304 | 3072 | 4096 |
