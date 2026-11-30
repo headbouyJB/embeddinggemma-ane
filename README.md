@@ -13,7 +13,7 @@ This repo has the conversion and benchmark scripts, and a small OpenAI-compatibl
 - **The 2,048-token bucket is wrong on the ANE** (chunks min 0.956) while correct on the CPU and GPU, so every bucket is validated on the ANE at build time, and 2048 is not built by default (`ALLOW_2048=1` builds it for the repro) and never served.
 - **Images:** the vision tower runs on the ANE as 4 stage packages at 0.42 s per image, with fidelity min 0.999947 (images with the document prompt) and 0.999936 (mixed). Text queries wait about 49 ms (p50) while images are being embedded; vision on the GPU avoids that at the cost of GPU time and memory.
 
-See [`eg2/README.md`](eg2/README.md) for the results, commands, API and known issues.
+To just run it as an embeddings server for an agent's memory, follow [Quick start: just the server](eg2/README.md#quick-start-just-the-server). See [`eg2/README.md`](eg2/README.md) for the results, commands, API and known issues.
 
 ## Results
 

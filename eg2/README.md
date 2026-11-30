@@ -13,6 +13,93 @@ There are **no weights, converted models or test images in git**. You download t
 
 Every command here runs from this directory (`eg2/`), with the repo's venv at `../venv`.
 
+## Quick start: just the server
+
+For running the server only. The benchmarks and the research behind it are under [Reproduce](#reproduce).
+
+You need an Apple silicon Mac, Python 3.12 (`python3.12` on the PATH, for example from Homebrew), about 16 GB of RAM for the build (the server itself needs about 1 GB), and the disk space under [Times, memory and disk](#times-memory-and-disk). Nothing here needs `sudo` or installs anything outside the clone.
+
+```sh
+git clone https://github.com/headbouyJB/embeddinggemma-ane.git
+cd embeddinggemma-ane/eg2
+
+# 1. Python environment (the repo's venv is ../venv)
+python3.12 -m venv ../venv
+../venv/bin/pip install -r ../requirements.txt -r requirements.txt
+
+# 2. Weights: downloads google/embeddinggemma-2 at the pinned revision (about 1.5 GB; not gated, Apache 2.0)
+#    into the Hugging Face cache, then writes weights/ (about 1.2 GB)
+../venv/bin/python bench/prepare_weights.py
+
+# 3. Reference vectors that the build validates each bucket against (sentence-transformers fp32 on the CPU).
+#    Output goes to results/ref-st.log
+bench/guard.sh ref-st ../venv/bin/python bench/ref_st.py
+
+# 4. Text buckets up to 1,536 tokens per input. Each one is converted, compiled, then checked on the ANE;
+#    a bucket that fails the check is never put in pkg/c/ (see results/build-failed.txt)
+bench/lock.sh bench/build.sh 64 384 512 640 768 896 1024 1152 1280 1536
+#    optional, for inputs up to 4,096 tokens: also build the long buckets
+bench/lock.sh bench/build.sh 1792 2304 3072 4096
+
+# 5. Optional, for images: test images, their fp32 reference, the vision packages, then the check on the ANE
+../venv/bin/python vision/make_images.py
+bench/guard.sh ref-mm ../venv/bin/python vision/ref_mm.py results/vision-ref
+bench/lock.sh vision/build_vision.sh
+bench/lock.sh bench/guard.sh e2e-ne-stages bench/to.sh 900 ../venv/bin/python vision/e2e_ane.py CPU_AND_NE pkg/v/eg2-vision-2520-s0-4.mlmodelc,pkg/v/eg2-vision-2520-s4-8.mlmodelc,pkg/v/eg2-vision-2520-s8-12.mlmodelc,pkg/v/eg2-vision-2520-s12-16.mlmodelc results/e2e-ne-stages.json
+
+# 6. Run it (text only)
+../venv/bin/python server/eg2_server.py --text-models pkg/c --weights weights --port 8096
+#    with images: add the 4 stage packages, one comma-separated argument
+#    --vision-model pkg/v/eg2-vision-2520-s0-4.mlmodelc,pkg/v/eg2-vision-2520-s4-8.mlmodelc,pkg/v/eg2-vision-2520-s8-12.mlmodelc,pkg/v/eg2-vision-2520-s12-16.mlmodelc
+```
+
+Then, in another terminal:
+
+```sh
+curl -s http://127.0.0.1:8096/health     # 503 while the buckets load, then 200 with the bucket list
+curl -s http://127.0.0.1:8096/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"model": "embeddinggemma-2-query", "input": "how do I run the tests"}' | head -c 200
+```
+
+`bench/guard.sh` refuses to start when less than 30% of memory is free, and stops its command if free memory drops below 15%; it writes the command's output to `results/<label>.log`. `bench/lock.sh` makes ANE jobs wait for each other. If step 4 lists a bucket in `results/build-failed.txt`, the server simply runs without it; an input then goes to the next larger bucket, or gets a 400 if none is left.
+
+To run it as a login service, see `../deploy/com.example.embeddinggemma2-ane.plist` and the steps under "Run as a service" in the top-level README (keep the clone outside `~/Documents`, `~/Desktop` and `~/Downloads` for that).
+
+### Point an agent's memory system at it
+
+- **Base URL:** `http://127.0.0.1:8096/v1` (OpenAI-compatible `POST /v1/embeddings`; `GET /v1/models`, `GET /health`).
+- **Model names and prompts:** EmbeddingGemma 2 wants a prompt on every input, and plain OpenAI-style clients send none. Pick one of:
+  - use the model name `embeddinggemma-2-query` for queries and `embeddinggemma-2-document` for documents being indexed; the server adds `task: search result | query: ` or `title: none | text: `;
+  - or let the client add the prefixes itself (for example qmd's `embedOptions.format: embeddinggemma`) and use any model name; the server then adds nothing;
+  - or, for a client that can only send one model name, start the server with `--default-prompt document` and accept that queries are embedded as documents (slightly worse retrieval than the query prompt; not measured here).
+
+  Text that already starts with an EmbeddingGemma prefix never gets a second one ([prefix guard](#server)). The full rules are under [Server](#server).
+- **Length:** at most 4,096 tokens per input with all buckets, 1,536 with the first ten (`max_tokens` in `/v1/models` and `/health`). A longer input gets a 400 that names it, so **the client must chunk** its documents below that. `"truncate": true` in a request cuts an over-long text to the limit instead (the rest is not embedded).
+- **Dimensions:** 768 by default; `"dimensions": 512`, `256` or `128` gives the Matryoshka sizes (truncated and renormalised). Use the same size for indexing and queries.
+- **Vectors are L2-normalised**, so cosine similarity and dot product are the same.
+- **Security:** it listens on `127.0.0.1` only, with no authentication and no TLS. Do not expose it with `--host` without something in front of it.
+- **Startup:** the first start after a build loads each bucket from the cache that step 4's check filled; poll `/health` until it returns 200 before sending work. Keep the server running: a new machine or a new build compiles each bucket for the ANE again on its first load (about 4 minutes for all 14 on an M4 Pro).
+
+Example for [qmd](https://github.com/tobi/qmd)-style configs that name a remote embedder by URL and model (the key names depend on your client):
+
+```yaml
+models:
+  embed: "http://127.0.0.1:8096/v1#embeddinggemma-2-ane"
+  embedOptions:
+    format: embeddinggemma    # the client adds the prefixes; the server adds none
+```
+
+### Times, memory and disk
+
+From the README's earlier runs on the M4 Pro (24 GB), not a fresh-clone measurement:
+
+| step | time | peak memory | disk |
+|---|---|---|---|
+| 3. reference vectors | about 25 s of encoding | 7.4 GB | small |
+| 4. text buckets, each | 27–37 s for 64–1280 (73 s just to convert 4096), plus the ANE check | 3.2–6.4 GB for 64–1280, 8.3 GB for 4096 | 2.6 GB for the ten up to 1536, 3.8 GB for all 14 |
+| 5. vision packages | about 8–9 s per stage to convert | 3.3–4.4 GB per stage | 290 MB + 63 MB |
+| 6. server | first load from the cache: about 5 s for 14 buckets | 0.85 GB (+ 0.54 GB for the vision child) | – |
+
 ## Results: text
 
 The same benchmark text as the EG-300M build: `../data/corpus.json` (256 Markdown chunks of public text, sources in `../data/THIRD_PARTY.md`) and 10 queries. Documents get the `title: none | text: ` prompt, and queries get `task: search result | query: `. Fidelity is the cosine to sentence-transformers fp32 on the CPU, on 60 texts: the first 50 chunks (up to 1,028 tokens, 29 of them over 512) and the 10 queries. "Long docs" are 8 documents of 1,700–8,000 tokens, made by joining consecutive corpus chunks (`eg2_ane.long_texts`). Tokens per second count real tokens only; padding is a cost inside the figures.
@@ -334,7 +421,7 @@ The response has the OpenAI shape, with `usage.prompt_tokens` / `total_tokens` (
 EG2_REAL=1 bench/lock.sh bench/to.sh 1200 ../venv/bin/python -m unittest tests.test_eg2_real -v
 ```
 
-`tests/test_eg2_stub.py` replaces the models with stubs (no Core ML): text predicts sleep 5 ms, vision predicts 150 ms. It checks that a text query during an 8-image batch finishes in well under one vision predict, that the low lane is not starved, round-robin across image requests, lazy load and idle unload, failure isolation, shutdown drain, and the HTTP edges: text, image, mixed, content parts and `image_url`; key order and prompt placement in the token ids; URLs refused; bad base64 and undecodable images; image limits; RGBA, grayscale and 3×2-pixel images; multipart; the token limit; Content-Length edges; 503 at `--max-queue`; `/health`, `/v1/models` and 404; `--max-inputs` on multipart; non-UTF-8 form fields, deeply nested JSON, and EPS or unknown image formats (400); an unexpected error (500, with the request slot held during decoding and released after); a vision worker that dies (its jobs get 503, new image work is refused, text still works); submits after shutdown has started; and the prompt rules: the order request `prompt` > model alias > `--default-prompt`, the unchanged default, the prefix guard (on and off, leading text part only), `truncate` (JSON and multipart, text-only), and the aliases in `/v1/models`. The HTTP cases need `weights/tokenizer.json` (step 2) or `EG2_TOKENIZER=<path>`; without it they are skipped. On the M4 Pro all 30 passed in 8.1 s (2026-11-30, after the prompt options were added; 24 before them in 7.8 s); the text query during the image batch took 6–8 ms.
+`tests/test_eg2_stub.py` replaces the models with stubs (no Core ML): text predicts sleep 5 ms, vision predicts 150 ms. It checks that a text query during an 8-image batch finishes in well under one vision predict, that the low lane is not starved, round-robin across image requests, lazy load and idle unload, failure isolation, shutdown drain, and the HTTP edges: text, image, mixed, content parts and `image_url`; key order and prompt placement in the token ids; URLs refused; bad base64 and undecodable images; image limits; RGBA, grayscale and 3×2-pixel images; multipart; the token limit; Content-Length edges; 503 at `--max-queue`; `/health`, `/v1/models` and 404; `--max-inputs` on multipart; non-UTF-8 form fields, deeply nested JSON, and EPS or unknown image formats (400); an unexpected error (500, with the request slot held during decoding and released after); a vision worker that dies (its jobs get 503, new image work is refused, text still works); submits after shutdown has started; and the prompt rules: the order request `prompt` > model alias > `--default-prompt`, the unchanged default, the prefix guard (on and off, leading text part only), `truncate` (JSON and multipart, text-only), and the aliases in `/v1/models`. The HTTP cases need `weights/tokenizer.json` (step 2) or `EG2_TOKENIZER=<path>`; without it they are skipped. On the M4 Pro all 30 passed in 8.0 s (2026-11-30, after the prompt options were added; 24 before them in 7.8 s); the text query during the image batch took 6–8 ms.
 
 `tests/test_eg2_real.py` runs the real buckets and the 4-stage vision chain on the ANE, over HTTP, against the references: the 60 text fidelity texts vs the text router's vectors (min cosine 0.999999937 on the M4 Pro), 21 images with the document prompt (min 0.999947), 16 mixed inputs (min 0.999936), the dict shorthand, multipart vs JSON, and `/health` without a 2048 bucket. All 5 passed in 31 s. Without `EG2_REAL=1`, or with any built file missing, every test is skipped.
 
