@@ -8,8 +8,15 @@ Model weights (not included)
   Prohibited Use Policy (https://ai.google.dev/gemma/prohibited_use_policy). The .mlpackage / .mlmodelc files you
   build from them are derived from the weights; if you share them, the Gemma terms apply to them.
 
+EmbeddingGemma 2 weights (not included)
+  eg2/ converts google/embeddinggemma-2 (Hugging Face, revision 914f7f89142e33e77833254d9c9b90c3cef7303b), which you
+  download yourself (eg2/bench/prepare_weights.py). Those weights are provided under the Gemma Terms of Use
+  (https://ai.google.dev/gemma/terms) and the Gemma Prohibited Use Policy (https://ai.google.dev/gemma/prohibited_use_policy).
+  The files that script writes (weights/), the reference vectors, and the .mlpackage / .mlmodelc files you build are
+  derived from the weights; if you share them, the Gemma terms apply to them.
+
 coremltools (BSD-3-Clause)
-  bench/convert.py contains _cast_fixed, a modified copy of the _cast function in
+  bench/convert.py, eg2/bench/convert.py and eg2/vision/convert_vision.py contain _cast_fixed, a modified copy of the _cast function in
   coremltools/converters/mil/frontend/torch/ops.py (coremltools 9.0).
 
   Copyright (c) 2020-2023, Apple Inc. All rights reserved.
@@ -43,3 +50,8 @@ Benchmark text (data/corpus.json)
   of npm packages from its dependency tree. data/THIRD_PARTY.md lists every source with its version, licence and
   copyright line, and carries the licence texts. Each excerpt remains under the licence of the package it came
   from, and copyright stays with its authors; it is included only as benchmark input.
+
+Test images (eg2/vision/data, not included)
+  No image is committed. eg2/vision/make_images.py draws the test images with Pillow and, if scikit-learn is installed,
+  copies two CC BY 2.0 photos from that package (china.jpg, flower.jpg) onto your machine. data/THIRD_PARTY.md gives
+  their sources and attribution.

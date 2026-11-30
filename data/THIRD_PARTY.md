@@ -82,6 +82,17 @@ The list comes from locating every chunk in the source tree. Versions are those 
 
 Licence counts: MIT 63 (including qmd), ISC 5, BlueOak-1.0.0 4, Apache-2.0 1.
 
+## Test images for the EmbeddingGemma 2 image path (not in this repo)
+
+No image is committed. `eg2/vision/make_images.py` draws 19 test images with Pillow (charts, rendered text pages, a form, a timetable, a receipt, a slide, shapes, synthetic scenes and edge cases); their text is written for this repo. If scikit-learn is installed, the same script also copies two photos that ship with scikit-learn (`sklearn/datasets/images/`) into `eg2/vision/data/` on your machine, where the image tests and benchmarks use them:
+
+| file | source | licence | attribution, as given in scikit-learn's `sklearn/datasets/images/README.txt` |
+|---|---|---|---|
+| `sk_china.jpg` (from `china.jpg`) | Flickr, https://www.flickr.com/photos/danielbuechele/6061409035/ | CC BY 2.0 (https://creativecommons.org/licenses/by/2.0/) | "Some rights reserved by danielbuechele"; retrieved 21 August 2011 by Robert Layton |
+| `sk_flower.jpg` (from `flower.jpg`) | Flickr, https://www.flickr.com/photos/vultilion/6056698931/ | CC BY 2.0 | the README's attribution line names danielbuechele, while its link points to the Flickr user vultilion; retrieved 21 August 2011 by Robert Layton |
+
+These two photos are not redistributed here; they are read from your scikit-learn installation. Without scikit-learn they are skipped, and the cases that use them are left out.
+
 ## Licence texts
 
 For each MIT and ISC source, the copyright line in the table above takes the place of the template's placeholder line (`Copyright (c) <year> <copyright holders>` for MIT, `Copyright <year> <owner>` for ISC).

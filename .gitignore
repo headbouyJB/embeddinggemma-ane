@@ -8,3 +8,6 @@ __pycache__/
 *.mlmodelc
 *.gguf
 .DS_Store
+weights/
+eg2/vision/data/
+.ane-lock/

@@ -1,0 +1,7 @@
+# EmbeddingGemma 2 additions, on top of ../requirements.txt (versions used for every number in eg2/README.md)
+pillow==13.0.0            # image decoding (server, tests, make_images.py)
+safetensors==0.8.0        # bench/prepare_weights.py and the conversion scripts
+# reference vectors for images only (vision/ref_mm.py; sentence-transformers' image processor uses it):
+torchvision==0.29.2
+# optional: the two scikit-learn sample photos used as test images (vision/make_images.py; see ../data/THIRD_PARTY.md)
+scikit-learn==1.9.1

@@ -1,0 +1,322 @@
+# EmbeddingGemma 2 on the Apple Neural Engine
+
+This directory runs [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2) (`google/embeddinggemma-2`, revision `914f7f89142e33e77833254d9c9b90c3cef7303b`) on the Apple Neural Engine (ANE) in fp16, for text, images, and mixed text+image inputs. The vectors stay within cosine 0.99999 of the fp32 sentence-transformers model on text, and within 0.99993 on images and mixed inputs.
+
+It uses the same approach as the EmbeddingGemma-300M build in the rest of this repo: fixed-length Core ML models ("buckets"), a router that pads each input to the smallest bucket that fits, and an attention mask. What differs for EG2:
+
+- **One fp16 fix is enough:** GELU-tanh written out (`x*x*x`, never `pow`) instead of Core ML's `gelu` op, in the MLP and in the new per-layer-embedding (PLE) gate. None of the three EG-300M fixes are needed ([Precision](#precision-on-the-ane)).
+- **The 2,048-token shape is numerically wrong on the ANE.** Every other shape tried is correct. `bench/build.sh` validates every bucket on the ANE before it can be served, refuses to build 2048, and the server never loads it ([Known issues](#known-issues)).
+- **Images** run through the vision tower as 4 stage packages on the ANE. Their soft tokens go into the unchanged text buckets.
+- **The server** (`server/eg2_server.py`) takes text, images, mixed inputs, content parts and multipart uploads. URLs are never fetched.
+
+There are **no weights, converted models or test images in git**. You download the weights yourself under the Gemma terms, and the scripts derive everything else on your machine ([Reproduce](#reproduce)).
+
+Every command here runs from this directory (`eg2/`), with the repo's venv at `../venv`.
+
+## Results: text
+
+The same benchmark text as the EG-300M build: `../data/corpus.json` (256 Markdown chunks of public text, sources in `../data/THIRD_PARTY.md`) and 10 queries. Documents get the `title: none | text: ` prompt, and queries get `task: search result | query: `. Fidelity is the cosine to sentence-transformers fp32 on the CPU, on 60 texts: the first 50 chunks (up to 1,028 tokens, 29 of them over 512) and the 10 queries. "Long docs" are 8 documents of 1,700–8,000 tokens, made by joining consecutive corpus chunks (`eg2_ane.long_texts`). Tokens per second count real tokens only; padding is a cost inside the figures.
+
+### MacBook Pro, Apple M4 Pro, 24 GB, macOS 27.2.1 (2026-11-30)
+
+ANE: 14 buckets (64, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 1792, 2304, 3072, 4096; no 2048), per-bucket `.mlmodelc`, `CPU_AND_NE`, in-process with pre-tokenised input; the fp16 embedding-row gather is timed. llama.cpp: release b12774 with `embeddinggemma-2-Q8_0.gguf` from `ggml-org/embeddinggemma-2-GGUF` (Metal), `llama-server --embedding -c 8192 -b 8192 -ub 8192 -np 1`, one text per HTTP request, on the same machine.
+
+| | ANE, 14 buckets | llama.cpp b12774 Q8_0 |
+|---|---|---|
+| first 64 chunks, one at a time (38,070 tokens) | **13,584 tok/s** (22.8 chunks/s), padding +11% | 10,763 tok/s (18.1 chunks/s) |
+| all 256 chunks (166,747 tokens) | **12,779 tok/s** (19.6 chunks/s), padding +10% | 10,640 tok/s (16.3 chunks/s) |
+| 8 long docs, 1,700–8,000 tokens | 5,047 tok/s (25,092 tokens: the 6,063- and 8,000-token docs truncated to 4,096) | **6,908 tok/s** (30,963 tokens, not truncated) |
+| one query, median / p90 | **3.41 / 3.46 ms** (in-process) | 6.69 / 7.32 ms (includes localhost HTTP) |
+| fidelity: chunks min / mean | **0.999995 / 0.999997** | 0.999889 / 0.999906 |
+| fidelity: chunks over 512 tokens, min | **0.999995** | 0.999890 |
+| fidelity: queries min / mean | **0.999993 / 0.999995** | 0.999947 / 0.999956 |
+| fidelity: long docs that fit in 4,096 (up to 4,000 tokens), min | **0.999985** | 0.999894 (all 8) |
+| Matryoshka 512 / 256 / 128: chunks min | 0.999995 / 0.999996 / 0.999996 | 0.999894 / 0.999906 / 0.999933 |
+| Matryoshka 512 / 256 / 128: queries min | 0.999993 / 0.999994 / 0.999995 | 0.999948 / 0.999953 / 0.999967 |
+| peak RSS | 0.85 GB (`ru_maxrss`, 14 buckets) | 1.04 GB (server) |
+| GPU utilisation (`ioreg`) | mean 9.9%, max 66%, over a run that includes 235 s of first-load ANE compiles (idle baseline 1.0%) | mean 70.3%, max 100% |
+
+On this Mac the ANE does 20–26% more tokens per second than llama.cpp Q8_0 on chunks of up to about 1,300 tokens, and a query takes half the time. Its error against fp32 is about 20× smaller (1 − cos on the chunks min: 5e-6 vs 1.1e-4). On the 8 long docs llama.cpp is faster (6,908 vs 5,047 tok/s), and the ANE build stops at 4,096 tokens per input. Matryoshka sizes are truncate-and-renormalise on both sides.
+
+The cached reload of all 14 buckets in a fresh process gave a query median / p90 of 3.33 / 3.37 ms.
+
+On a private set of 1,085 document chunks (up to 1,467 tokens) and 58 queries, checked locally against its own fp32 reference, the minimum cosine was 0.999970 for chunks and 0.999986 for queries. That set is not in this repo.
+
+Commands (after [Reproduce](#reproduce) steps 1–4; `bench/run_rest.sh` runs the first three):
+
+```sh
+# ANE router bench: fidelity, long docs, throughput, query latency, compute plan
+bench/lock.sh bench/gpu_sample.sh results/router-NE.gpu bench/guard.sh router-NE bench/to.sh 1800 ../venv/bin/python bench/ane_bench.py CPU_AND_NE results/router-NE pkg/c/eg2-64.mlmodelc:64 pkg/c/eg2-384.mlmodelc:384 pkg/c/eg2-512.mlmodelc:512 pkg/c/eg2-640.mlmodelc:640 pkg/c/eg2-768.mlmodelc:768 pkg/c/eg2-896.mlmodelc:896 pkg/c/eg2-1024.mlmodelc:1024 pkg/c/eg2-1152.mlmodelc:1152 pkg/c/eg2-1280.mlmodelc:1280 pkg/c/eg2-1536.mlmodelc:1536 pkg/c/eg2-1792.mlmodelc:1792 pkg/c/eg2-2304.mlmodelc:2304 pkg/c/eg2-3072.mlmodelc:3072 pkg/c/eg2-4096.mlmodelc:4096 --plan --sets=fid,long,first64,all256,longtput,query
+
+# cached reload in a fresh process: same buckets, --sets=query, label router-NE-reload
+
+# full-bucket latency (median of 15 predicts, 7 above 2048)
+bench/lock.sh bench/guard.sh blat-post bench/to.sh 900 ../venv/bin/python bench/bucket_lat.py CPU_AND_NE results/blat-post.json pkg/c/eg2-64.mlmodelc:64 pkg/c/eg2-512.mlmodelc:512 pkg/c/eg2-1024.mlmodelc:1024 pkg/c/eg2-1536.mlmodelc:1536 pkg/c/eg2-1792.mlmodelc:1792 pkg/c/eg2-2304.mlmodelc:2304 pkg/c/eg2-3072.mlmodelc:3072 pkg/c/eg2-4096.mlmodelc:4096 pkg/repro/eg2-2048.mlmodelc:2048
+
+# llama.cpp baseline (Reproduce step 7)
+bench/to.sh 900 bench/gpu_sample.sh results/lcpp-eg2-q8.gpu bench/lcpp_serve.sh lcpp-eg2-q8
+```
+
+In zsh, write bucket lists out as above: an unquoted `$VAR` does not word-split there.
+
+### Full-bucket latency and first load (M4 Pro)
+
+| bucket (tokens) | 64 | 512 | 1024 | 1536 | 1792 | 2048 | 2304 | 3072 | 4096 |
+|---|---|---|---|---|---|---|---|---|---|
+| ms per predict | 3.43 | 32.35 | 77.66 | 131.08 | 161.64 | 211.11 | 265.45 | 485.56 | 872.43 |
+| tok/s at a full bucket | 18,657 | 15,825 | 13,186 | 11,718 | 11,087 | 9,701 | 8,680 | 6,327 | 4,695 |
+
+The 2048 row is timing only: that bucket gives wrong vectors on the ANE.
+
+The first load of each bucket compiles it for the ANE: 6.6, 10.4, 11.4, 12.5, 13.3, 14.4, 14.9, 16.2 and 17.7 s for 64–1280; 20.6, 24.5, 31.0 and 41.5 s for 1792, 2304, 3072 and 4096; 24.1 s for 2048. In a fresh process afterwards, each bucket loaded from the cache in 0.06–0.08 s; all 14 stayed cached.
+
+Every bucket places 2,839 ops on the ANE and 1 on the CPU (an input `cast`; the embedding gather is done by the client). Check it with `--plan`.
+
+## Results: images and mixed inputs
+
+Test set: 58 cases on 21 images: each image bare, each image with the document prompt, and 16 mixed text+image inputs (`vision/cases.py`). The images are made by `vision/make_images.py` ([Reproduce](#reproduce) step 8). The fp32 reference is sentence-transformers on the CPU (`vision/ref_mm.py`). Every figure is from the MacBook Pro above (M4 Pro, 2026-11-30); the image path was not measured on the mini.
+
+### Fidelity through the serving path
+
+The path: `server/eg2_mm.py` decodes and resizes the image, computes 2-D RoPE and position embeddings on the client, runs the vision package(s), and writes the soft tokens into the text buckets on the ANE.
+
+| vs sentence-transformers fp32 | 4 stage packages on the ANE (served) | one package on the ANE | one package on the GPU (`--vision-cu gpu`) |
+|---|---|---|---|
+| bare images (21): min / mean | **0.999967 / 0.999988** | 0.999967 / 0.999988 | 0.999978 / 0.999995 |
+| images + document prompt (21) | **0.999947 / 0.999983** | 0.999947 / 0.999983 | 0.999953 / 0.999990 |
+| mixed text+image (16) | **0.999936 / 0.999982** | 0.999936 / 0.999982 | 0.999924 / 0.999986 |
+| token ids equal to sentence-transformers | 58 / 58 | 58 / 58 | 58 / 58 |
+| text only (60 fidelity texts) vs the text router's vectors | max abs diff 3.3e-8 | same | same |
+
+Text-only inputs give the text build's vectors. Image inputs use the 384–896 buckets; the faulty 2048 bucket is never used.
+
+Before any Core ML, the fp32 port was checked against sentence-transformers (`vision/probe_mm.py`, float64): token ids 58/58 identical; the resize (torch `F.interpolate`, bicubic, antialiased, on uint8) bit-identical to the reference pixels on all 21 images; end-to-end cosine 1.00000000 at exact length and padded to a bucket. PIL's bicubic resize is up to 2/255 off on at most 0.3% of pixels, which costs up to 4e-5 cosine (min 0.99996), so the server resizes with torch by default (`--resize pil` exists for installs without torch).
+
+### Speed and memory
+
+Vision alone, then end to end (decode, resize, vision, text bucket, document prompt), over the 21 images (`vision/vbench.py`):
+
+| | predict, median | vision images/s | end-to-end images/s | GPU utilisation, mean | peak RSS |
+|---|---|---|---|---|---|
+| **ANE, batch 1** | **406 ms** | **2.46** | **2.29** | 0.0% | 1.45 GB |
+| ANE, batch 2 | 991 ms | 2.02 | 1.82 | 0.0% | 1.59 GB |
+| ANE, batch 4 | 2,010 ms | 1.99 | 1.67 | 0.0% | 2.05 GB |
+| GPU, batch 1 | 169 ms | 5.93 | 5.08 | 87.0% | 4.49 GB |
+| GPU, batch 4 | 658 ms | 6.08 | 4.57 | 90.4% | 4.56 GB |
+
+Batching makes the ANE slower, so the server runs one image at a time. Decoding and resizing take about 5 ms per image on the CPU. The 4-stage chain takes 416 ms per image in the serving path, vs 406 ms for one package.
+
+Through the server (`vision/load_test.py`): 200 text queries alone, then queries every 50 ms for 40 s while another connection posts batches of the 21 images back to back.
+
+| server configuration | query p50 / p90 / p99, idle | **query p50 / p90 / p99 / max while images are embedded** | images/s | GPU mean | RSS: server + vision process |
+|---|---|---|---|---|---|
+| **vision on the ANE, 4 stages (default)** | 3.8 / 4.4 / 5.2 ms | **49 / 59 / 110 / 121 ms** | 2.19 | 0.0% | 0.88 + 0.54 = 1.42 GB |
+| vision on the ANE, one package | 3.8 / 4.3 / 4.9 ms | 353 / 362 / 387 / 389 ms | 2.28 | 0.0% | 0.91 + 0.48 = 1.39 GB |
+| vision on the GPU, one package | 3.8 / 3.9 / 4.4 ms | **4.4 / 5.7 / 130 / 204 ms** | **4.98** | 72.8% | 0.89 + 3.07 = 3.96 GB |
+
+Loads: the vision packages compile for the ANE on first load (12.2 s for the single package, 11.8 s for all four stages); a cached load in a fresh process took 0.15 s. In the server, the vision process starts on the first image request: 1.4 s with the packages cached, and the first image request took 1.9 s. The 14 cached text buckets were ready in 5.0–5.8 s. Clean shutdown on SIGTERM took 0.8 s.
+
+On disk: the 4 stage packages are 290 MB together (the single package is also 290 MB), plus `weights/vision_pos_f32.npy` (63 MB). Conversion peaked at 3.3–4.4 GB RSS per stage package and 4.4 GB for the single package (9.0 GB for batch 4).
+
+### Document images: a first look
+
+10 generated document-like images (three rendered text pages, a form, a timetable, a tall receipt, a slide, and bar, line and pie charts), embedded with the document prompt, and 20 text queries, 2 per image. Some queries are lexical ("council tax"); some need the content ("which tool removes a chain pin", "how warm is London in July").
+
+| | recall@1 | MRR | lowest score of the right page |
+|---|---|---|---|
+| sentence-transformers fp32 | 20 / 20 | 1.0 | – |
+| this ANE path | **20 / 20** | **1.0** | 0.699 |
+
+This is a smoke test, not a retrieval benchmark: 10 visually distinct, cleanly rendered candidates, and no scanned pages or dense multi-column PDFs. A whole page becomes 256–280 soft tokens, so small print on a full A4 page is probably below the resolution (inferred, not measured).
+
+Commands:
+
+```sh
+# fidelity through the serving path, plus the document-image check (4 stages; the single package and GPU are the same with other arguments)
+bench/lock.sh bench/guard.sh e2e-ne-stages bench/to.sh 900 ../venv/bin/python vision/e2e_ane.py CPU_AND_NE pkg/v/eg2-vision-2520-s0-4.mlmodelc,pkg/v/eg2-vision-2520-s4-8.mlmodelc,pkg/v/eg2-vision-2520-s8-12.mlmodelc,pkg/v/eg2-vision-2520-s12-16.mlmodelc results/e2e-ne-stages.json
+bench/lock.sh bench/guard.sh e2e-ne-final bench/to.sh 900 ../venv/bin/python vision/e2e_ane.py CPU_AND_NE pkg/v/eg2-vision-2520.mlmodelc results/e2e-ne-final.json
+bench/lock.sh bench/guard.sh e2e-gpu bench/to.sh 900 ../venv/bin/python vision/e2e_ane.py CPU_AND_GPU pkg/v/eg2-vision-2520.mlmodelc results/e2e-gpu.json
+
+# vision speed (batch 2 and 4 need packages converted with --B 2 / --B 4, compiled as pkg/v/eg2-vision-2520-b2.mlmodelc etc.)
+bench/lock.sh bench/gpu_sample.sh results/vb-ne-b1.gpu bench/guard.sh vb-ne-b1 bench/to.sh 900 ../venv/bin/python vision/vbench.py CPU_AND_NE pkg/v/eg2-vision-2520.mlmodelc 1 results/vb-ne-b1.json --ref-cu=CPU_ONLY
+bench/lock.sh bench/gpu_sample.sh results/vb-gpu-b1.gpu bench/guard.sh vb-gpu-b1 bench/to.sh 900 ../venv/bin/python vision/vbench.py CPU_AND_GPU pkg/v/eg2-vision-2520.mlmodelc 1 results/vb-gpu-b1.json
+
+# the server under image load (starts and stops its own server on port 18096)
+bench/lock.sh bench/gpu_sample.sh results/ltF-ane4.gpu bench/to.sh 900 ../venv/bin/python vision/load_test.py ane results/ltF-ane4.json --vision=pkg/v/eg2-vision-2520-s0-4.mlmodelc,pkg/v/eg2-vision-2520-s4-8.mlmodelc,pkg/v/eg2-vision-2520-s8-12.mlmodelc,pkg/v/eg2-vision-2520-s12-16.mlmodelc
+bench/lock.sh bench/gpu_sample.sh results/ltF-ane1.gpu bench/to.sh 900 ../venv/bin/python vision/load_test.py ane results/ltF-ane1.json --vision=pkg/v/eg2-vision-2520.mlmodelc
+bench/lock.sh bench/gpu_sample.sh results/ltF-gpu1.gpu bench/to.sh 900 ../venv/bin/python vision/load_test.py gpu results/ltF-gpu1.json --vision=pkg/v/eg2-vision-2520.mlmodelc
+```
+
+## Known issues
+
+- **The 2,048-token bucket is wrong on the ANE.** On `CPU_AND_NE` it gives chunks min 0.956278 and queries min 0.950231 against the exact fp32 graph on the same input; long docs 0.957–0.976. The same package is correct on `CPU_ONLY` (0.999948 / 0.999979) and on `CPU_AND_GPU` (0.999999 / 1.000000), and its compute plan is the same as every other bucket's (2,839 ANE ops, 1 CPU cast). It reproduced in a second conversion with a norm prescale (`--ps auto:16`: 0.944515 / 0.984029). Every other shape built is correct on the ANE: 64, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1536, 1792, 2304, 2560, 3072 and 4096 (table under [Precision](#precision-on-the-ane)). The cause is not known; it looks like a shape-specific ANE problem with the 2048×2048 attention. So:
+  - `bench/build.sh` validates every bucket on the ANE and moves a failing one to `pkg/bad/` instead of `pkg/c/`;
+  - it refuses S = 2048 (`ALLOW_2048=1` builds it into `pkg/repro/` for the repro only);
+  - the server skips any `eg2-2048.mlmodelc` it finds, and `/health` never lists it;
+  - inputs of 1,793–2,304 tokens go to the 2304 bucket.
+- **Text queries wait while images are embedded on the ANE.** The ANE runs one program at a time, also across processes, and a Core ML predict cannot be interrupted. With the vision tower in one package, a text query waited for the 0.4 s vision predict in flight: p50 353 ms (3.8 ms idle). Split into 4 stage packages of 4 layers, the wait is p50 49 ms, p99 110 ms. 8 stages of 2 layers gave the same p50 (49 ms), so about 50 ms appears to be this Mac's floor for sharing the ANE between processes (inferred; the scheduling is not visible without Apple's tools). If queries must stay at idle latency during bulk image ingestion, run vision on the GPU (`--vision-cu gpu` with the single package): query p50 4.4 ms and 4.98 images/s, but 73% GPU and about 2.5 GB more memory. Or ingest images when queries are rare. Text throughput during image work was not measured.
+- **coremltools holds the GIL during `predict()`.** In one process, a vision predict stalled the text worker even with vision on the GPU (query p50 114 ms during image batches; 351 ms with vision on the ANE). The server therefore runs the vision model in a child process (`server/vision_proc.py`), which brought the GPU case to 4.4 ms. `vision/gil_check.py` measures the effect; any further in-process model would need its own process too.
+- **One compile hang wedged Core ML.** During the shape sweep around 2048, compiling a 2048 variant with extra folds (`--beta auto:32 --gamma auto:32`) stopped making progress: 0% CPU, with `ANECompilerService` also idle. After that process was stopped, every Core ML load hung, including a cached `.mlmodelc` and `CPU_ONLY`, until `aned` and `ANECompilerService` were stopped with sudo and macOS restarted them. It did not recur in the later runs of this study. So every compile and load in these scripts runs under a hard time limit (`bench/to.sh`), builds record and skip failed shapes, and building and validating should happen away from a serving process.
+- **Inputs over 4,096 tokens.** The largest bucket is 4,096 tokens; the model itself takes 8,192. The benchmark router truncates longer inputs to 4,096 tokens: the 6,063- and 8,000-token docs then had cosine 0.9699 and 0.9706 to their full-length reference. The server does not truncate: an item over the largest bucket gets a 400 that names it, so the client must chunk it (or send it to llama.cpp). An 8,192 bucket was not built: at 4,096 the ANE (4,695 tok/s at a full bucket) is already slower than llama.cpp on long docs.
+- **First load compiles every bucket for the ANE.** For 13 text buckets that took 235 s on the M4 Pro; then 0.06–0.08 s per bucket from the cache. Keep the server resident.
+- **The persistent input buffer workaround** for the coremltools idle-time crash (see Known issues in the top-level README) is used here too, for the text buckets and the vision stages.
+
+## Precision on the ANE
+
+EG2 is a Gemma-4-family model and differs from EG-300M in ways that matter for fp16: a per-layer `layer_scalar` keeps the residual stream at most 475 (EG-300M reached 155k), and the MLP's `gelu(gate)·up` is 6–118 instead of about 0.5. The port (`bench/eg2_ane.py`) follows transformers 5.24.1 `EmbeddingGemma2TextModel`: Gemma-4 RMSNorm (`·w`, no `1+w`), q/k norms with weight and a v norm without, attention scaling 1.0, a bidirectional sliding window of |q−k| ≤ 512, 4 full-attention layers (5, 11, 17, 23) with 512-wide heads, per-layer embeddings (PLE) with their own gated residual block, then the projection to 768, mean pooling and L2. In fp32 it matches sentence-transformers at cosine ≥ 0.9999999 on the 60 fidelity texts and 1.000000 on the long docs (`bench/probe.py`).
+
+The packages take `embeds` (fp16 `[1, S, 512]`, raw rows of the embedding table, gathered by the client from `weights/embed_f16.npy`) plus `attention_mask`. That keeps the 268 MB table out of every bucket: about 275 MB per `.mlmodelc` instead of 521 MB, with identical fidelity.
+
+Ablation on the 512 bucket: ANE vs the exact fp32 graph on the same input, 60 fidelity texts (`bench/ablate.sh`):
+
+| graph (`bench/convert.py` flags) | chunks min / mean, queries min |
+|---|---|
+| native `gelu` op: `--ps none --gelu op` | 0.999969 / 0.999977, 0.999972 |
+| **explicit GELU-tanh (default):** `--ps none --gelu tanh` | **0.999995 / 0.999996, 0.999993** |
+| norm prescale, native `gelu`: `--ps auto:16 --gelu op` | 0.999969 / 0.999977, 0.999972 |
+| norm prescale, explicit GELU: `--ps auto:64 --gelu tanh` | 0.999995 / 0.999996, 0.999993 |
+| + per-layer power-of-two folds on `up_proj` (β) and the PLE input (γ): `--ps auto:16 --gelu tanh --beta auto:32 --gamma auto:32` | 0.999995 / 0.999997, 0.999994 |
+| gather inside the graph: `--emb ids` | 0.999995 / 0.999996, 0.999993 |
+
+The fp16 simulation in `bench/probe.py` predicts that x² inside several norms overflows; the ANE results show no effect from a prescale that prevents it. The β/γ folds and the residual scale (`--alpha`) are implemented, exact in real arithmetic, and off by default. The calibration texts for any fold are corpus chunks 50–64, which are in neither the fidelity set nor the long docs.
+
+Per-bucket validation on the ANE, vs the exact fp32 graph on the same padded or truncated input (`bench/diag.py CPU_AND_NE`; the same check `bench/build.sh` now runs on every bucket):
+
+| bucket | chunks min / queries min | long docs |
+|---|---|---|
+| 64 | 0.999990 / 0.999993 | – |
+| 384 | 0.999992 / 0.999993 | – |
+| 512, 640, 768, 896, 1024, 1152, 1280 | 0.999995 / 0.999993 each | – |
+| 1536 | 0.999995 / 0.999993 | ≥ 0.999995 |
+| 1792, 2304, 2560, 3072 | 0.999995 / 0.999993 each | ≥ 0.999987 |
+| 4096 | 0.999995 / 0.999993 | ≥ 0.999979 (vs fp32 on the same truncated input); vs the reference where the doc fits: 0.999985 at 4,000 tokens |
+| **2048** | **0.956278 / 0.950231** | 0.957–0.976 |
+
+### The vision tower
+
+16 layers, width 768, 12 heads of 64, 2-D RoPE, no final norm; a 3×3 average pool to at most 280 soft tokens, then a weightless RMSNorm and a projection to 512 (`vision/eg2_vision.py`, from transformers 5.24.1 `Gemma4VisionModel` and `EmbeddingGemma2MultimodalEmbedder`). The processor resizes every image, small ones upscaled, to the largest grid of 48-pixel blocks within 2,520 16×16 patches. There are 521 distinct grids, but the patch count hardly varies: over 20,000 random images with aspect ratios from 1:8 to 8:1, the grid fills 82–100% of 2,520 patches (median 93%; `vision/resize_stats.py`). So there is one fixed 2,520-patch shape with a patch mask. The client orders patches so each 3×3 pool block is contiguous; pooling is then a reshape and a mean. This is exact, because attention is permutation-equivariant once RoPE and position embeddings are per patch. The client also sends the 2-D RoPE cos/sin and the summed position embeddings.
+
+Soft tokens go into the text sequence at the `<|image|>` slots without scaling; the text bucket then runs unchanged. There is no image-specific attention mask and the positions are plain 0..S−1, as in the reference.
+
+Only explicit GELU-tanh is applied. Its effect is small here (ANE, bare images min 0.999968 vs 0.999946 with the `gelu` op). A residual scale of 1/4 or 1/16 changed nothing measurable. The error appears in layers 9–16 (flattened soft tokens vs fp32: 0.999999 after 4 layers, 0.999995 after 8, 0.999937 after 12, 0.999329 after 16). The same package on the GPU gives the same order of error, so what remains looks like plain fp16 rounding in a residual stream of about 1,000. The worst single soft token (0.947, on a flat gray gradient) averages out in the embedding. A per-token use, such as a late-interaction index, would see it.
+
+Each stage package places 398–408 ops on the ANE and 1 `cast` on the CPU (`vision/plan.py`).
+
+## Reproduce
+
+On Apple silicon, from `eg2/`.
+
+1. **Environment** (Python 3.12):
+   ```sh
+   python3.12 -m venv ../venv && ../venv/bin/pip install -r ../requirements.txt -r requirements.txt
+   ```
+   The study ran the sentence-transformers reference in a second venv with the same versions plus torchvision.
+2. **Weights.** Read and accept the [Gemma Terms of Use](https://ai.google.dev/gemma/terms) for `google/embeddinggemma-2`. Then:
+   ```sh
+   ../venv/bin/python bench/prepare_weights.py
+   ```
+   It downloads the model at revision `914f7f89142e33e77833254d9c9b90c3cef7303b` into the Hugging Face cache (or reads a local snapshot named by `EG2_HF`) and writes `weights/`: the text backbone, `tokenizer.json`, the fp16 embedding table, the vision weights and the vision position table (about 1.2 GB). Nothing there goes into git.
+3. **Reference vectors and token lists** for the text sets:
+   ```sh
+   bench/guard.sh ref-st ../venv/bin/python bench/ref_st.py    # results/ref-fid.vec.npy, ref-long.vec.npy, tokens.json
+   ```
+4. **Build the text buckets** (each is converted, compiled, then validated on the ANE):
+   ```sh
+   bench/lock.sh bench/build.sh 64 384 512 640 768 896 1024 1152 1280 1536 1792 2304 3072 4096
+   ```
+   Per bucket: 27–37 s to convert and compile for 64–1280 (73 s just to convert 4096), 3.2–6.4 GB peak RSS for 64–1280 and 8.3 GB for 4096, plus the validation run. The 14 buckets take 3.8 GB on disk; the ten up to 1536 take 2.6 GB. The validation's first load is also the bucket's ANE compile. Failures are listed in `results/build-failed.txt`. To serve only up to 1,536 tokens, build the first ten.
+5. **Optional: the 2048 repro.** `ALLOW_2048=1 bench/lock.sh bench/build.sh 2048` builds it into `pkg/repro/`, unvalidated; then `bench/lock.sh bench/to.sh 900 ../venv/bin/python bench/diag.py CPU_AND_NE pkg/repro/eg2-2048.mlmodelc:2048 --sets=fid,long` (and `CPU_ONLY`, `CPU_AND_GPU`). `bench/sweep_long.sh` builds the shapes around it into `pkg/sw/`.
+6. **Benchmark:** the commands under [Results: text](#results-text).
+7. **llama.cpp baseline (optional).** Extract the official `llama-b12774-bin-macos-arm64.tar.gz` so that `../bin/llama-b12774/llama-server` exists (as for the EG-300M baseline). Put `embeddinggemma-2-Q8_0.gguf` from `ggml-org/embeddinggemma-2-GGUF` (revision `6ea3e3a3`; 309,855,456 bytes, sha256 `2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135`) in `../models/`. Then `bench/lcpp_serve.sh lcpp-eg2-q8`.
+8. **Images.**
+   ```sh
+   ../venv/bin/python vision/make_images.py                                       # vision/data/ (not in git)
+   bench/guard.sh ref-mm ../venv/bin/python vision/ref_mm.py results/vision-ref     # sentence-transformers fp32 reference
+   bench/guard.sh probe-mm-f64 ../venv/bin/python vision/probe_mm.py results/vision-ref   # fp32 port check (optional)
+   bench/lock.sh vision/build_vision.sh                                           # pkg/v/: 4 stages + single package
+   ```
+   `make_images.py` draws 19 images with Pillow (the results used Pillow 13.0.0; with that version the files were byte-identical on a rerun). With scikit-learn installed it also copies scikit-learn's two CC BY 2.0 sample photos; without it, the cases that use them are skipped, which leaves 19 images and fewer cases than the 58 above. Then validate the vision packages on the ANE before serving them: `bench/lock.sh bench/to.sh 900 ../venv/bin/python vision/diag_vision.py CPU_AND_NE pkg/v/eg2-vision-2520.mlmodelc` and the `e2e_ane.py` commands above. `diag_vision.py` and the conversion self-check need the reference pixels that `ref_mm.py` writes.
+9. **Another Mac.** Copy `eg2/` with `pkg/c/` (and `pkg/v/`), `weights/embed_f16.npy`, `weights/tokenizer.json` and `weights/vision_pos_f32.npy`; for the benchmarks also `results/tokens.json` and `results/ref-*.vec.npy`. Only coremltools, numpy, tokenizers and Pillow (plus torch for the default image resize) are needed there. Never copy a 2048 bucket. The first load compiles every bucket for that machine's ANE. `bench/mini_run.sh` holds the steps used on a 16 GB Mac.
+
+`bench/guard.sh`, `bench/guard_mini.sh` and `bench/gpu_sample.sh` are the same helpers as for EG-300M (memory guard and GPU sampler). `bench/to.sh SECONDS CMD` runs a command under a hard time limit. `bench/lock.sh CMD` holds a lock directory (`eg2/.ane-lock`, or `ANE_LOCK`) so that two ANE jobs never overlap.
+
+## Server
+
+```sh
+../venv/bin/python server/eg2_server.py --text-models pkg/c --weights weights --port 8096 \
+  --vision-model pkg/v/eg2-vision-2520-s0-4.mlmodelc,pkg/v/eg2-vision-2520-s4-8.mlmodelc,pkg/v/eg2-vision-2520-s8-12.mlmodelc,pkg/v/eg2-vision-2520-s12-16.mlmodelc
+# vision on the GPU instead (idle-level query latency during image work; 73% GPU and about 2.5 GB more memory):
+#   --vision-model pkg/v/eg2-vision-2520.mlmodelc --vision-cu gpu
+# without --vision-model it is a text-only server
+curl -s http://127.0.0.1:8096/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"input": "how do I run the tests", "prompt": "query"}'
+```
+
+It loads every `eg2-<S>.mlmodelc` in `--text-models` except 2048, with `CPU_AND_NE` set explicitly, and warms each one. `GET /health` returns 503 until then. It uses the standard library HTTP server plus numpy, coremltools, tokenizers and Pillow (and torch for the default resize). It listens on `127.0.0.1` and has no authentication or TLS.
+
+**Endpoints:** `POST /v1/embeddings` (also `/embeddings`), `GET /v1/models`, `GET /health`, `GET /metrics` (Prometheus text).
+
+**`input`** is a string, an object, or a list of them; each item is one embedding:
+
+| item | meaning |
+|---|---|
+| `"text"` | text only |
+| `{"image": IMG}` | one image |
+| `{"text": "...", "image": IMG}` | text and image, **in the key order given** (as sentence-transformers' dict input) |
+| `{"content": [PART, ...]}` or a bare `[PART, ...]` | any ordered mix of `{"type": "text", "text": ...}`, `{"type": "image", "image": IMG}` and `{"type": "image_url", "image_url": {"url": "data:..."}}` |
+
+`IMG` is base64 image bytes or a base64 `data:` URL. **URLs are never fetched:** anything that starts with `scheme://` gets a 400, `image_url` must be a `data:` URL, and nothing is ever opened as a file path.
+
+**Multipart upload:** `multipart/form-data`, where each file part is one image input and each part named `input` is one text input, in body order. The fields `prompt`, `dimensions`, `encoding_format` and `model` are accepted as form fields.
+
+**Options per request:**
+- `prompt`: `"query"` (`task: search result | query: `), `"document"` (`title: none | text: `), or any literal string. It is prepended to every item, as sentence-transformers' `prompt=` does; `encode_document(image)` corresponds to `"prompt": "document"`. Without `prompt` nothing is added, as in the EG-300M server.
+- `dimensions`: 768, 512, 256 or 128 (Matryoshka; truncated, then renormalised).
+- `encoding_format`: `float` or `base64` (little-endian float32).
+- `model` is echoed back.
+
+The response has the OpenAI shape, with `usage.prompt_tokens` / `total_tokens` (an image counts as its soft tokens plus 2 markers, 237–282 tokens) and `usage.images`.
+
+**Limits** (400 beyond them): `--max-images` 64 per request, `--max-images-per-input` 8, the largest bucket per item (4,096 tokens with the 14-bucket set), `--max-inputs` 2,048, `--max-body-mb` 64, and 64 megapixels per decoded image. `--max-queue` (256) bounds accepted requests (503 beyond it). Content-Length is required; chunked bodies are refused.
+
+**Scheduling:**
+- A text worker owns the text buckets. Its high-priority lane takes text-only requests in round-robin slices of `--slice` (8) inputs. Its low-priority lane takes the text stage of image requests; it runs when the high lane is empty, or once after every `--low-every` (4) high slices while it waits.
+- A vision worker runs one image per turn, round-robin across image requests, in a child process. The child starts on the first image and stops after `--vision-idle-s` (600) without image work, which frees its memory (0 keeps it). A vision failure fails only that request; a dead or hung child is restarted on the next image.
+- SIGTERM or SIGINT: new requests get 503; accepted ones finish (up to `--drain-s`, 60 s), vision first, then text.
+
+### Tests
+
+```sh
+../venv/bin/python -m unittest tests.test_eg2_stub -v
+EG2_REAL=1 bench/lock.sh bench/to.sh 1200 ../venv/bin/python -m unittest tests.test_eg2_real -v
+```
+
+`tests/test_eg2_stub.py` replaces the models with stubs (no Core ML): text predicts sleep 5 ms, vision predicts 150 ms. It checks that a text query during an 8-image batch finishes in well under one vision predict, that the low lane is not starved, round-robin across image requests, lazy load and idle unload, failure isolation, shutdown drain, and the HTTP edges: text, image, mixed, content parts and `image_url`; key order and prompt placement in the token ids; URLs refused; bad base64 and undecodable images; image limits; RGBA, grayscale and 3×2-pixel images; multipart; the token limit; Content-Length edges; 503 at `--max-queue`; `/health`, `/v1/models` and 404. The HTTP cases need `weights/tokenizer.json` (step 2) or `EG2_TOKENIZER=<path>`; without it they are skipped. On the M4 Pro all 17 passed in 7.3 s; the text query during the image batch took 7 ms.
+
+`tests/test_eg2_real.py` runs the real buckets and the 4-stage vision chain on the ANE, over HTTP, against the references: the 60 text fidelity texts vs the text router's vectors (min cosine 0.999999937 on the M4 Pro), 21 images with the document prompt (min 0.999947), 16 mixed inputs (min 0.999936), the dict shorthand, multipart vs JSON, and `/health` without a 2048 bucket. All 5 passed in 31 s. Without `EG2_REAL=1`, or with any built file missing, every test is skipped.
+
+## Files
+
+| path | what |
+|---|---|
+| `bench/eg2_ane.py` | the text model re-implemented for tracing: masks, PLE, the optional folds, the fp16 simulation, the corpus sets |
+| `bench/prepare_weights.py` | extracts the weights, tokenizer, embedding table and vision tables from the checkpoint into `weights/` |
+| `bench/convert.py`, `bench/compile.py`, `bench/build.sh` | one bucket per conversion; compile to `.mlmodelc`; build + per-bucket ANE validation |
+| `bench/ane_bench.py`, `bench/bucket_lat.py` | bucket router benchmark (fidelity, throughput, query latency, `--plan`); per-bucket latency and load time |
+| `bench/diag.py`, `bench/probe.py`, `bench/ablate.sh`, `bench/sweep_long.sh`, `bench/longcheck.sh` | ANE vs fp32 per bucket; fp32 exactness, activation ranges and fp16 simulation; the ablation; the shape sweep around 2048 |
+| `bench/ref_st.py` | sentence-transformers fp32 reference vectors and token lists |
+| `bench/run_rest.sh`, `bench/mini_run.sh` | the router, reload, latency and validation runs; the steps used on a 16 GB Mac |
+| `bench/lcpp_serve.sh`, `bench/lcpp_bench.py` | llama.cpp baseline over HTTP |
+| `bench/lock.sh`, `bench/to.sh`, `bench/guard.sh`, `bench/guard_mini.sh`, `bench/gpu_sample.sh` | ANE lock, time limit, memory guards, GPU sampler |
+| `vision/eg2_vision.py`, `vision/convert_vision.py`, `vision/build_vision.sh` | the vision tower re-implemented; its conversion (`--stage lo:hi`, `--B`); the stage and single-package build |
+| `vision/ref_mm.py`, `vision/probe_mm.py`, `vision/diag_vision.py`, `vision/plan.py` | reference, fp32 port check, ANE vs fp32, compute plan |
+| `vision/e2e_ane.py`, `vision/vbench.py`, `vision/load_test.py` | serving-path fidelity and document check, vision speed, server under load |
+| `vision/gil_check.py`, `vision/switch_check.py`, `vision/contend_check.py` | GIL, ANE program switch, and cross-process ANE contention checks |
+| `vision/make_images.py`, `vision/cases.py`, `vision/resize_stats.py` | the test images, the test cases, the bucket-design statistics |
+| `server/eg2_server.py`, `server/eg2_mm.py`, `server/vision_proc.py` | the server, its numpy/Pillow runtime (preprocessing, soft-token injection, stage chain), the vision child process |
+| `tests/test_eg2_stub.py`, `tests/test_eg2_real.py` | stubbed scheduling and HTTP tests; real-model tests |
+| `requirements.txt` | the extra packages for this directory |
+
+## Licence
+
+The code is Apache-2.0, as the rest of the repo (`../LICENSE`); `../NOTICE` lists the parts that come from elsewhere. The EmbeddingGemma 2 weights are not included. They are under the [Gemma Terms of Use](https://ai.google.dev/gemma/terms) and the [Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy); the files in `weights/` and the Core ML models you build are derived from them, so if you share those, the Gemma terms apply. No test image is in the repo; `../data/THIRD_PARTY.md` lists the sources of the two optional scikit-learn photos.

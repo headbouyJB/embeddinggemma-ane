@@ -1,0 +1,354 @@
+"""Scheduling, lazy-load, admission and HTTP-edge tests for server/eg2_server.py with stubbed models (no Core ML).
+
+    ../venv/bin/python -m unittest tests.test_eg2_stub -v      (from eg2/)
+
+The text worker's and vision worker's _load/_predict are replaced: text predicts sleep 5 ms, vision predicts sleep
+VISION_S. Needs numpy and Pillow. The HTTP cases also need the model's tokenizer.json (weights/tokenizer.json from
+bench/prepare_weights.py, or EG2_TOKENIZER=path) and the tokenizers package; without them they are skipped.
+"""
+import atexit, base64, http.client, io, json, os, shutil, socket, sys, tempfile, threading, time, unittest
+from types import SimpleNamespace
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "server"))
+import eg2_server as A  # noqa: E402
+import eg2_mm as MM  # noqa: E402
+
+TEXT_S, VISION_S = 0.005, 0.15
+TOK = os.environ.get("EG2_TOKENIZER") or os.path.join(ROOT, "weights", "tokenizer.json")
+
+
+def png(w=64, h=48, color=(200, 30, 30), mode="RGB"):
+    from PIL import Image
+    b = io.BytesIO(); Image.new(mode, (w, h), color).save(b, "PNG"); return b.getvalue()
+
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def model_dir():
+    d = tempfile.mkdtemp(prefix="eg2-stub-")
+    atexit.register(shutil.rmtree, d, True)   # only empty directories named like buckets
+    for S in (64, 384, 512, 1024, 2048):
+        os.mkdir(os.path.join(d, f"eg2-{S}.mlmodelc"))
+    return d
+
+
+class StubText(A.TextWorker):
+    def __init__(self, adm, slice_n=8, low_every=4, gate=None):
+        super().__init__(model_dir(), "unused", slice_n, low_every, adm)
+        self.trace, self.gate = [], gate
+
+    def _load(self):
+        self.loaded, self.load_s = len(self.buckets), 0.0
+        self.ready.set()
+
+    def _predict(self, item):
+        if self.gate is not None:
+            self.gate.wait()
+        time.sleep(TEXT_S)
+        self.trace.append((tuple(item.ids), len(item.softs)))
+        v = np.zeros(768, np.float32); v[0] = 1
+        return v, next(b for b in self.buckets if b >= len(item.ids))
+
+
+class StubVision(A.VisionWorker):
+    def __init__(self, text, adm, idle_s=0.0):
+        super().__init__("unused", "unused", "ane", idle_s, text, adm)
+        self.trace = []
+
+    def _load(self):
+        time.sleep(0.05); self.model = SimpleNamespace(close=lambda: None); self.loads += 1; self.state = "ready"; self.last_load_s = 0.05
+
+    def _predict(self, patches, Hp, Wp):
+        time.sleep(VISION_S); self.trace.append(time.perf_counter())
+        return np.zeros((Hp * Wp // 9, 512), np.float32)
+
+
+def wait_for(cond, timeout=10):
+    t0 = time.time()
+    while not cond():
+        if time.time() - t0 > timeout:
+            raise AssertionError("timed out")
+        time.sleep(0.002)
+
+
+def mk_job(ids_list, n_images=0):
+    items = []
+    for ids in ids_list:
+        imgs = [(np.zeros((2304, 768), np.float32), 48, 48)] * n_images
+        items.append(A.Item(list(ids), imgs))
+    return A.Job(items)
+
+
+class TestScheduling(unittest.TestCase):
+    def setUp(self):
+        self.adm = A.Admission(64)
+        self.t = StubText(self.adm); self.v = StubVision(self.t, self.adm)
+        self.t.start(); self.v.start(); self.t.ready.wait(5)
+
+    def tearDown(self):
+        self.v.stop(); self.v.join(5); self.t.stop(); self.t.join(5)
+
+    def submit(self, job, image):
+        self.adm.acquire()
+        (self.v.submit(job) if image else self.t.submit(job, "high"))
+        return job
+
+    def test_text_query_not_stuck_behind_photo_batch(self):
+        photos = self.submit(mk_job([[2, 7, 1]] * 8, n_images=1), True)   # 8 images, ~1.2 s of vision work
+        wait_for(lambda: len(self.v.trace) >= 1)
+        t0 = time.perf_counter()
+        q = self.submit(mk_job([[2, 9, 1]]), False)
+        self.assertTrue(q.done.wait(5))
+        dt = time.perf_counter() - t0
+        print(f"\n  text query during an 8-image batch: {dt * 1000:.0f} ms (vision predict {VISION_S * 1000:.0f} ms each)")
+        self.assertLess(dt, 0.1)
+        self.assertFalse(photos.done.is_set())
+        self.assertTrue(photos.done.wait(10))
+        self.assertEqual(photos.error, None)
+        self.assertTrue(all(n == 1 for ids, n in self.t.trace if ids[1] == 7))  # each image item got its soft tokens
+
+    def test_high_lane_first_but_low_not_starved(self):
+        gate = threading.Event()
+        self.t.gate = gate
+        low = mk_job([[2, 5, 1]] * 2, n_images=1)
+        self.adm.acquire(); self.t.submit(low, "low")   # text stage of an image request
+        highs = [self.submit(mk_job([[2, 6, 1]] * 8), False) for _ in range(12)]
+        gate.set()
+        self.assertTrue(low.done.wait(10))
+        for h in highs:
+            self.assertTrue(h.done.wait(10))
+        order = [ids[1] for ids, _ in self.t.trace]
+        k = order.index(5)
+        print(f"\n  low-lane item ran after {k} high-lane predicts (low-every 4, slice 8)")
+        self.assertLessEqual(k, 8 * 5)   # at most --low-every (+1 in flight) slices of 8 before it
+        self.assertGreater(k, 0)
+
+    def test_round_robin_across_image_requests(self):
+        a = self.submit(mk_job([[2, 7, 1]] * 6, n_images=1), True)
+        wait_for(lambda: len(self.v.trace) >= 1)
+        b = self.submit(mk_job([[2, 8, 1]], n_images=1), True)
+        self.assertTrue(b.done.wait(5))
+        print(f"\n  single-image request behind a 6-image one finished after {len(self.v.trace)} vision predicts")
+        self.assertLessEqual(len(self.v.trace), 3)
+        self.assertTrue(a.done.wait(10))
+
+
+class TestLazyVision(unittest.TestCase):
+    def test_lazy_load_and_idle_unload(self):
+        adm = A.Admission(8)
+        t = StubText(adm); v = StubVision(t, adm, idle_s=0.3); t.start(); v.start(); t.ready.wait(5)
+        try:
+            adm.acquire(); j = mk_job([[2, 9, 1]]); t.submit(j, "high"); j.done.wait(5)
+            self.assertEqual((v.loads, v.state), (0, "unloaded"))   # text never loads vision
+            adm.acquire(); j = mk_job([[2, 7, 1]], 1); v.submit(j); self.assertTrue(j.done.wait(5))
+            self.assertEqual(v.loads, 1)
+            wait_for(lambda: v.state == "unloaded", 3)
+            self.assertEqual(v.unloads, 1)
+            adm.acquire(); j = mk_job([[2, 7, 1]], 1); v.submit(j); self.assertTrue(j.done.wait(5))
+            self.assertEqual(v.loads, 2)
+        finally:
+            v.stop(); v.join(5); t.stop(); t.join(5)
+
+    def test_vision_failure_fails_request_not_server(self):
+        adm = A.Admission(8)
+        t = StubText(adm); v = StubVision(t, adm)
+        v._predict = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+        t.start(); v.start(); t.ready.wait(5)
+        try:
+            adm.acquire(); j = mk_job([[2, 7, 1]], 1); v.submit(j)
+            self.assertTrue(j.done.wait(5)); self.assertIn("boom", j.error)
+            wait_for(lambda: adm.outstanding == 0)
+            adm.acquire(); j = mk_job([[2, 9, 1]]); t.submit(j, "high"); self.assertTrue(j.done.wait(5)); self.assertIsNone(j.error)
+        finally:
+            v.stop(); v.join(5); t.stop(); t.join(5)
+
+
+class TestShutdown(unittest.TestCase):
+    def test_drain_finishes_image_and_text_requests(self):
+        adm = A.Admission(8)
+        t = StubText(adm); v = StubVision(t, adm); t.start(); v.start(); t.ready.wait(5)
+        adm.acquire(); a = mk_job([[2, 7, 1]] * 3, 1); v.submit(a)
+        adm.acquire(); b = mk_job([[2, 9, 1]] * 4); t.submit(b, "high")
+        wait_for(lambda: len(v.trace) >= 1)
+        with adm.lock:
+            adm.stopping = True
+        with self.assertRaises(A.ShuttingDown):
+            adm.acquire()
+        v.stop(); v.join(10); t.stop(); t.join(10)   # the server's order: vision first, then text
+        self.assertTrue(a.done.is_set() and b.done.is_set())
+        self.assertEqual((a.error, b.error, a.pos, b.pos), (None, None, 3, 4))
+        self.assertFalse(t.is_alive() or v.is_alive())
+        self.assertEqual(adm.outstanding, 0)
+
+
+def _have_tokenizer():
+    try:
+        import tokenizers  # noqa: F401
+    except ImportError:
+        return False
+    return os.path.isfile(TOK)
+
+
+@unittest.skipUnless(_have_tokenizer(), "needs the tokenizers package and the EG2 tokenizer.json (weights/ or EG2_TOKENIZER)")
+class TestHTTPStub(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from tokenizers import Tokenizer
+        cls.gate = threading.Event(); cls.gate.set()
+        cls.adm = A.Admission(4)
+        cls.t = StubText(cls.adm, gate=cls.gate); cls.v = StubVision(cls.t, cls.adm)
+        cls.t.start(); cls.v.start(); cls.t.ready.wait(5)
+        cfg = SimpleNamespace(log_requests=False, max_body_bytes=1 << 20, max_inputs=64, max_images=4, max_images_per_input=2,
+                              resize="pil", model_name="stub", started=time.time(), max_queue=4)
+
+        class H(A.Handler):
+            pass
+        H.cfg, H.text, H.vision, H.adm, H.tk, H.metrics = cfg, cls.t, cls.v, cls.adm, Tokenizer.from_file(TOK), A.Metrics()
+        cls.H = H
+        cls.httpd = A.Server(("127.0.0.1", 0), H)
+        cls.port = cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.gate.set(); cls.httpd.shutdown(); cls.v.stop(); cls.v.join(5); cls.t.stop(); cls.t.join(5)
+
+    def req(self, method, path, body=None, headers=None, raw=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        try:
+            data = raw if raw is not None else (json.dumps(body) if body is not None else None)
+            c.request(method, path, data, headers or {"Content-Type": "application/json"})
+            r = c.getresponse(); out = r.read()
+            return r.status, out.decode()
+        finally:
+            c.close()
+
+    def ids_of_last(self):
+        return list(self.t.trace[-1][0])
+
+    def test_text_image_and_mixed(self):
+        st, body = self.req("POST", "/v1/embeddings", {"input": ["hello", {"image": b64(png())},
+                                                                  {"text": "a red box", "image": "data:image/png;base64," + b64(png())}],
+                                                       "dimensions": 256})
+        self.assertEqual(st, 200, body)
+        d = json.loads(body)
+        self.assertEqual(len(d["data"]), 3); self.assertEqual(len(d["data"][0]["embedding"]), 256)
+        self.assertEqual(d["usage"]["images"], 2)
+
+    def test_part_order_and_prompt(self):
+        img = b64(png(96, 96))
+        for parts, first_after_prompt in (({"text": "cat", "image": img}, "text"), ({"image": img, "text": "cat"}, "image")):
+            st, body = self.req("POST", "/v1/embeddings", {"input": parts, "prompt": "document"})
+            self.assertEqual(st, 200, body)
+            ids = self.ids_of_last()
+            ref = self.H.tk.encode("title: none | text: ").ids
+            self.assertEqual(ids[:len(ref) - 2], ref[:-2])   # <bos> + prompt (its trailing space may merge with the text)
+            boi = ids.index(MM.IMG_ID) - 1
+            self.assertEqual(ids[boi], 255999)
+            self.assertEqual(ids.count(MM.IMG_ID), 256)      # small images are upscaled to the budget: 96x96 -> 768x768
+            # image first: <bos> prompt-with-trailing-space-token <|image> ...; text first: "... text: cat" <|image>
+            self.assertEqual(ids[:boi + 1] == ref[:-1] + [255999], first_after_prompt == "image")
+            self.assertEqual(ids[-3:], [MM.IMG_ID, 258882, 1] if first_after_prompt == "text" else ids[-3:])
+
+    def test_content_parts_and_image_url(self):
+        st, body = self.req("POST", "/v1/embeddings", {"input": [[{"type": "text", "text": "chart"},
+                                                                  {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64(png())}},
+                                                                  {"type": "text", "text": "end"}]]})
+        self.assertEqual(st, 200, body)
+
+    def test_urls_never_fetched(self):
+        for bad in ("http://example.invalid/x.png", "https://example.invalid/x.png", "file:///etc/hosts", "ftp://h/x"):
+            st, body = self.req("POST", "/v1/embeddings", {"input": {"image": bad}})
+            self.assertEqual(st, 400, bad); self.assertIn("never fetched", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": {"image": "/etc/hosts"}})   # treated as (bad) base64, never opened
+        self.assertEqual(st, 400)
+        st, body = self.req("POST", "/v1/embeddings", {"input": {"image": "/9j/" + b64(png())[4:]}})  # base64 may start with '/'
+        self.assertNotIn("never fetched", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": [[{"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}]]})
+        self.assertEqual(st, 400); self.assertIn("never fetched", body)
+
+    def test_bad_images(self):
+        st, body = self.req("POST", "/v1/embeddings", {"input": {"image": "!!!notbase64"}})
+        self.assertEqual(st, 400); self.assertIn("base64", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": {"image": b64(b"not an image at all")}})
+        self.assertEqual(st, 400); self.assertIn("cannot decode", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": [{"image": b64(png())}] * 5})
+        self.assertEqual(st, 400); self.assertIn("--max-images", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": [[{"type": "image", "image": b64(png())}] * 3]})
+        self.assertEqual(st, 400); self.assertIn("per-input", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": {"video": "x"}})
+        self.assertEqual(st, 400)
+
+    def test_rgba_gray_and_tiny_images_accepted(self):
+        for im in (png(mode="RGBA", color=(0, 0, 255, 100)), png(mode="L", color=128), png(3, 2)):
+            st, body = self.req("POST", "/v1/embeddings", {"input": {"image": b64(im)}})
+            self.assertEqual(st, 200, body)
+
+    def test_multipart_upload(self):
+        bnd = "XbOuNdArYx"
+        parts = [(b'Content-Disposition: form-data; name="file"; filename="a.png"\r\nContent-Type: image/png\r\n\r\n', png()),
+                 (b'Content-Disposition: form-data; name="input"\r\n\r\n', b"some text"),
+                 (b'Content-Disposition: form-data; name="prompt"\r\n\r\n', b"document"),
+                 (b'Content-Disposition: form-data; name="dimensions"\r\n\r\n', b"128")]
+        body = b"".join(b"--" + bnd.encode() + b"\r\n" + h + d + b"\r\n" for h, d in parts) + b"--" + bnd.encode() + b"--\r\n"
+        st, out = self.req("POST", "/v1/embeddings", raw=body, headers={"Content-Type": f"multipart/form-data; boundary={bnd}"})
+        self.assertEqual(st, 200, out)
+        d = json.loads(out)
+        self.assertEqual((len(d["data"]), len(d["data"][0]["embedding"]), d["usage"]["images"]), (2, 128, 1))
+
+    def test_too_many_tokens_is_400(self):
+        st, body = self.req("POST", "/v1/embeddings", {"input": "word " * 1200})
+        self.assertEqual(st, 400); self.assertIn("maximum is 1024", body)
+
+    def test_content_length_edges(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            s.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: x\r\nContent-Length: -5\r\n\r\n")
+            data = s.recv(65536)
+        finally:
+            s.close()
+        self.assertTrue(data.startswith(b"HTTP/1.1 400"), data[:60])
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            s.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = s.recv(65536)
+        finally:
+            s.close()
+        self.assertTrue(data.startswith(b"HTTP/1.1 411"), data[:60])
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:   # the server answers from the header alone and closes; it never reads the oversized body
+            s.sendall(b"POST /v1/embeddings HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999\r\n\r\n")
+            data = s.recv(65536)
+        finally:
+            s.close()
+        self.assertTrue(data.startswith(b"HTTP/1.1 413"), data[:60])
+
+    def test_fifth_concurrent_request_gets_503_and_metrics(self):
+        self.gate.clear()
+        out = []
+        th = [threading.Thread(target=lambda: out.append(self.req("POST", "/v1/embeddings", {"input": "x"})[0])) for _ in range(4)]
+        [x.start() for x in th]
+        wait_for(lambda: self.adm.outstanding == 4)
+        st, body = self.req("POST", "/v1/embeddings", {"input": "x"})
+        self.assertEqual(st, 503); self.assertIn("--max-queue", body)
+        st, m = self.req("GET", "/metrics")
+        self.assertIn("eg2_requests_outstanding 4", m)
+        self.gate.set(); [x.join(10) for x in th]
+        self.assertEqual(out, [200] * 4)
+        wait_for(lambda: self.adm.outstanding == 0)
+
+    def test_health_models_and_404(self):
+        st, body = self.req("GET", "/health")
+        self.assertEqual(st, 200); self.assertIn("vision", json.loads(body))
+        self.assertNotIn(2048, json.loads(body)["buckets"])     # the faulty bucket is never served
+        st, body = self.req("GET", "/v1/models"); self.assertIn("image", body)
+        self.assertEqual(self.req("GET", "/secret-probe-path-123")[0], 404)
+        st, m = self.req("GET", "/metrics"); self.assertNotIn("probe", m)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
