@@ -53,7 +53,8 @@ PROMPTS = {"query": "task: search result | query: ", "document": "title: none | 
 # model aliases that select a prompt (step 2 of the prompt order in the docstring)
 ALIASES = {"embeddinggemma-2-query": "query", "embeddinggemma-2-document": "document"}
 # the EmbeddingGemma prompt shapes from the model card: "task: <task> | query: " and "title: <title or none> | text: "
-EG_PREFIX_RE = re.compile(r"^(?:task: [^\n|]*\| query: |title: [^\n]*? \| text: )")
+# (the space after "query:" / "text:" is optional: "query:x" and a bare trailing "query:" count as prefixed too)
+EG_PREFIX_RE = re.compile(r"^(?:task: [^\n|]*\| query: ?|title: [^\n]*? \| text: ?)")
 SKIP_BUCKETS = {2048}   # numerically wrong on the ANE (eg2/README.md, Known issues); never served
 URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
@@ -553,7 +554,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(503, {"status": "loading", "loaded": t.loaded, "buckets": len(t.buckets), "vision": vis}, path)
         elif path in ("/v1/models", "/models"):
             dflt = getattr(self.cfg, "default_prompt", None)
-            ids = [(self.cfg.model_name, "default" if dflt not in (None, "", "none") else "none")] + \
+            # the plain name's prompt: its own alias prompt if --model-name is an alias (resolve_prompt applies it),
+            # else --default-prompt
+            own = ALIASES.get(self.cfg.model_name) or ("default" if dflt not in (None, "", "none") else "none")
+            ids = [(self.cfg.model_name, own)] + \
                   [(a, p) for a, p in ALIASES.items() if a != self.cfg.model_name]
             self._send(200, {"object": "list", "data": [{
                 "id": mid, "object": "model", "created": int(self.cfg.started), "owned_by": "local",
@@ -685,7 +689,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadInput("'prompt' must be a string", "prompt")
             model = req.get("model"); model = model if isinstance(model, str) and model else self.cfg.model_name
             prompt = resolve_prompt(prompt, model, getattr(self.cfg, "default_prompt", None))
-            truncate = req.get("truncate", False)
+            truncate = req.get("truncate")
+            if truncate is None:   # absent or JSON null: the default
+                truncate = False
             if type(truncate) is not bool:
                 raise BadInput("'truncate' must be true or false", "truncate")
             n_img = sum(1 for parts in raw_items for p in parts if p[0] == "image")

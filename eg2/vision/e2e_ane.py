@@ -2,7 +2,8 @@
 embeddings, vision package, soft-token injection, existing text buckets) vs the ST fp32 reference, from raw image files.
 Also: text-only fid set through the same code vs ST and, if present, vs the text build's router vectors (results/router-NE.fid.vec.npy),
 and the doc-image retrieval first look (ranks of the relevant page for 20 text queries, fp32 ST vs this path).
-usage: e2e_ane.py VISION_CU VISION.mlmodelc OUT.json [--resize torch|pil] [--text-cu CPU_AND_NE] [--mincos 0.9999]
+usage: e2e_ane.py VISION_CU VISION.mlmodelc OUT.json [--resize=torch|pil] [--text-cu=CPU_AND_NE] [--mincos=0.9999]
+(flags take the = form only)
 The last line is "CHECK ok" or "CHECK FAILED" (exit status 1); the router comparison is skipped when that file is absent."""
 import sys, os, json, time, resource, numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
@@ -13,6 +14,9 @@ from tokenizers import Tokenizer
 
 args = [a for a in sys.argv[1:] if not a.startswith("--")]
 fl = dict((a.split("=", 1) + [""])[:2] for a in sys.argv[1:] if a.startswith("--"))
+if any(a.startswith("--") and "=" not in a for a in sys.argv[1:]) or len(args) != 3:
+    sys.exit("usage: e2e_ane.py VISION_CU VISION.mlmodelc OUT.json [--resize=torch|pil] [--text-cu=CU] [--mincos=C]; "
+             "flags take the = form, e.g. --mincos=0.9999")
 VCU = getattr(ct.ComputeUnit, args[0]); VP = args[1]; OUT = args[2]
 TCU = getattr(ct.ComputeUnit, fl.get("--text-cu", "CPU_AND_NE")); RS = fl.get("--resize", "torch")
 REF = os.path.join(ROOT, "results", "vision-ref"); meta = json.load(open(os.path.join(REF, "meta.json")))

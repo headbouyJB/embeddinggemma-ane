@@ -5,6 +5,7 @@
   (launchd does not expand ~ or $HOME), then install it as a per-user agent the same way as the EG-300M template
   (top-level README, "Run as a service"). Only validated buckets belong in eg2/pkg/c (bench/build.sh puts them there).
   For a text-only server, delete the two vision-model lines. Logs go to StandardErrorPath (the server logs to stderr).
+  The repo does not install this file, and this EG2 template has never been run as an installed agent.
 -->
 <plist version="1.0">
 <dict>

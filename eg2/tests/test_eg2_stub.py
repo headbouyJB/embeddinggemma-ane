@@ -241,7 +241,9 @@ class TestPromptRules(unittest.TestCase):
     def test_prefix_pattern(self):
         m = A.EG_PREFIX_RE.match
         for t in ("task: search result | query: x", "task: question answering | query: x", "title: none | text: x",
-                  "title: My notes | text: x", "task: code retrieval | query: "):
+                  "title: My notes | text: x", "task: code retrieval | query: ",
+                  # no space after the colon: followed directly by text, or at the very end
+                  "task: search result | query:x", "task: search result | query:", "title: none | text:body", "title: none | text:"):
             self.assertTrue(m(t), t)
         for t in ("x", " task: search result | query: x", "Task: search result | query: x", "title: none text: x",
                   "the title: none | text: x", "task: a\nb | query: x", "title: a\nb | text: x"):
@@ -503,6 +505,10 @@ class TestHTTPStub(unittest.TestCase):
         self.assertEqual(st, 400); self.assertIn("text-only", body)
         st, body = self.req("POST", "/v1/embeddings", {"input": "x", "truncate": "yes"})
         self.assertEqual(st, 400); self.assertIn("truncate", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": "x", "truncate": None})   # JSON null = the default (false)
+        self.assertEqual(st, 200, body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": long, "truncate": None})
+        self.assertEqual(st, 400); self.assertIn("truncate", body)
         st, out = self.multipart([(b'Content-Disposition: form-data; name="input"\r\n\r\n', long.encode()),
                                   (b'Content-Disposition: form-data; name="truncate"\r\n\r\n', b"true")])
         self.assertEqual(st, 200, out)
@@ -513,6 +519,20 @@ class TestHTTPStub(unittest.TestCase):
         self.assertEqual(set(d), {"stub", "embeddinggemma-2-query", "embeddinggemma-2-document"})
         self.assertEqual((d["stub"]["prompt"], d["embeddinggemma-2-query"]["prompt"], d["embeddinggemma-2-document"]["prompt"]),
                          ("none", "query", "document"))
+
+    def test_models_lists_an_alias_model_name_with_its_prompt(self):
+        old = self.H.cfg.model_name
+        try:
+            self.H.cfg.model_name = "embeddinggemma-2-query"   # --model-name set to an alias: listed once, with "query"
+            st, body = self.req("GET", "/v1/models")
+            data = json.loads(body)["data"]
+            self.assertEqual(sorted(m["id"] for m in data), ["embeddinggemma-2-document", "embeddinggemma-2-query"])
+            self.assertEqual({m["id"]: m["prompt"] for m in data}["embeddinggemma-2-query"], "query")
+            st, out = self.req("POST", "/v1/embeddings", {"input": "q"})   # and a plain request gets that prompt
+            self.assertEqual(st, 200, out)
+            self.assertEqual(self.ids_of_last(), self.H.tk.encode(A.PROMPTS["query"] + "q").ids)
+        finally:
+            self.H.cfg.model_name = old
 
     def test_health_models_and_404(self):
         st, body = self.req("GET", "/health")
