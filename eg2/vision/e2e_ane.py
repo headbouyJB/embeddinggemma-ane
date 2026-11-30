@@ -1,8 +1,9 @@
 """End-to-end check of the SERVING path (server/eg2_mm.py: decode, resize, patches, client-side RoPE / position
 embeddings, vision package, soft-token injection, existing text buckets) vs the ST fp32 reference, from raw image files.
-Also: text-only fid set through the same code vs ST and vs the text build's router vectors (results/router-NE.fid.vec.npy),
+Also: text-only fid set through the same code vs ST and, if present, vs the text build's router vectors (results/router-NE.fid.vec.npy),
 and the doc-image retrieval first look (ranks of the relevant page for 20 text queries, fp32 ST vs this path).
-usage: e2e_ane.py VISION_CU VISION.mlmodelc OUT.json [--resize torch|pil] [--text-cu CPU_AND_NE]"""
+usage: e2e_ane.py VISION_CU VISION.mlmodelc OUT.json [--resize torch|pil] [--text-cu CPU_AND_NE] [--mincos 0.9999]
+The last line is "CHECK ok" or "CHECK FAILED" (exit status 1); the router comparison is skipped when that file is absent."""
 import sys, os, json, time, resource, numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "server")); sys.path.insert(0, HERE)
@@ -68,11 +69,15 @@ res["groups"] = {g: {"min": min(c), "mean": float(np.mean(c)), "n": len(c)} for 
 res["tok_ok"] = sum(r["tok_ok"] for r in res["cases"].values())
 # text-only: fid through the same text path
 TJ = json.load(open(os.path.join(ROOT, "results", "tokens.json")))
-REFF = np.load(os.path.join(ROOT, "results", "ref-fid.vec.npy")); RNE = np.load(os.path.join(ROOT, "results", "router-NE.fid.vec.npy"))
+REFF = np.load(os.path.join(ROOT, "results", "ref-fid.vec.npy"))
 tv = np.stack([text_vec(TJ["tokens"][x], []) for x in TJ["fid"]])
-cr = (tv * REFF).sum(1); cb = (tv * RNE).sum(1) / np.linalg.norm(RNE, axis=1)
-res["text_fid"] = {"vs_st_docs_min": float(cr[:50].min()), "vs_st_q_min": float(cr[50:].min()), "vs_textbuild_min": float(cb.min()),
-                   "max_abs_vs_textbuild": float(np.abs(tv - RNE / np.linalg.norm(RNE, axis=1, keepdims=True)).max())}
+cr = (tv * REFF).sum(1)
+res["text_fid"] = {"vs_st_docs_min": float(cr[:50].min()), "vs_st_q_min": float(cr[50:].min())}
+RNE_P = os.path.join(ROOT, "results", "router-NE.fid.vec.npy")   # written by the router benchmark (bench/ane_bench.py) only
+if os.path.exists(RNE_P):
+    RNE = np.load(RNE_P); cb = (tv * RNE).sum(1) / np.linalg.norm(RNE, axis=1)
+    res["text_fid"].update({"vs_textbuild_min": float(cb.min()),
+                            "max_abs_vs_textbuild": float(np.abs(tv - RNE / np.linalg.norm(RNE, axis=1, keepdims=True)).max())})
 # doc retrieval first look
 qv_ref = np.load(os.path.join(REF, "docq.vec.npy"))
 docs = K.DOC_IMAGES
@@ -92,3 +97,10 @@ json.dump(res, open(OUT, "w"), indent=1)
 print(json.dumps({k: v for k, v in res.items() if k not in ("cases", "retrieval")}, indent=1))
 for r in ret:
     print(f"  {r['rank_ane']} / {r['rank_st']}  {r['q']!r} -> gold {r['gold']} (top: {r['top_ane']})")
+# one verdict line: every image/mixed group and the text set within MINCOS (default 0.9999) of sentence-transformers fp32
+MINCOS = float(fl.get("--mincos", "0.9999"))
+worst = min([g["min"] for g in res["groups"].values()] + [res["text_fid"]["vs_st_docs_min"], res["text_fid"]["vs_st_q_min"]])
+ok = worst >= MINCOS and res["tok_ok"] == len(res["cases"])
+print(f"CHECK {'ok' if ok else 'FAILED'}: min cosine to sentence-transformers fp32 {worst:.6f} (threshold {MINCOS}), "
+      f"token ids identical {res['tok_ok']}/{len(res['cases'])}")
+sys.exit(0 if ok else 1)

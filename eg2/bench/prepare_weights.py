@@ -32,7 +32,11 @@ def main():
     keys = list(f.keys())
     text = {k[len("language_model."):]: f.get_tensor(k) for k in keys if k.startswith("language_model.")}
     save_file(text, E.WFILE)
-    shutil.copy(os.path.join(src, "tokenizer.json"), E.TOKJ)
+    # copy the bytes only: a Hugging Face cache file can be read-only, and a copied read-only mode would make a re-run
+    # of this script fail with PermissionError
+    if os.path.lexists(E.TOKJ):
+        os.remove(E.TOKJ)
+    shutil.copyfile(os.path.join(src, "tokenizer.json"), E.TOKJ)
     np.save(os.path.join(W, "embed_f16.npy"), text["embed_tokens.weight"].half().numpy())
     print(f"text: {len(text)} tensors -> {E.WFILE}; embed_f16.npy {tuple(text['embed_tokens.weight'].shape)}", flush=True)
     del text
