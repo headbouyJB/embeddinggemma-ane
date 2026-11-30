@@ -11,10 +11,17 @@ Inputs ('input' is a string or a list; each item is one embedding):
 - {"content": [PART, ...]} or [PART, ...]  any ordered mix; PART = {"type": "text", "text": "..."} |
                                            {"type": "image", "image": IMG} | {"type": "image_url", "image_url": {"url": "data:..."}}
 IMG is base64 image bytes or a data: URL. URLs are NEVER fetched (http/https/file/... -> 400).
-Optional 'prompt': "query" / "document" (the EmbeddingGemma prompts) or any literal string, prepended to every item,
-exactly as sentence-transformers' prompt= (encode_document on an image gives "title: none | text: " + image).
+The prompt (prepended to every item, exactly as sentence-transformers' prompt=; encode_document on an image gives
+"title: none | text: " + image) is chosen in this order:
+  1. the request's 'prompt': "query" / "document" (the EmbeddingGemma prompts), "none" or "" (no prompt), or a literal;
+  2. the model alias: 'model' "embeddinggemma-2-query" or "embeddinggemma-2-document" (listed in /v1/models);
+  3. --default-prompt (query | document | none | a literal; default none, i.e. nothing is added).
+Prefix guard (on unless --no-prefix-guard): an item whose text already starts with an EmbeddingGemma prefix
+("task: ... | query: " or "title: ... | text: ") gets no second prompt.
+Optional 'truncate': true cuts a text-only item that is over the largest bucket to that bucket (the tail is dropped,
+<eos> kept) instead of the default 400. It is truncation, not splitting: the dropped text is not embedded.
 multipart/form-data upload is also accepted: each file part is one image input, each part named "input" is one text
-input, in body order; fields "prompt", "dimensions", "encoding_format", "model" as in JSON.
+input, in body order; fields "prompt", "dimensions", "encoding_format", "model", "truncate" as in JSON.
 
 Scheduling:
 - TextWorker owns the text buckets. Its HIGH lane takes text-only requests (round-robin slices as the text server);
@@ -42,7 +49,11 @@ log = logging.getLogger("eg2_server")
 
 MRL_DIMS = (768, 512, 256, 128)
 LAT_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60)
-PROMPTS = {"query": "task: search result | query: ", "document": "title: none | text: "}
+PROMPTS = {"query": "task: search result | query: ", "document": "title: none | text: ", "none": ""}
+# model aliases that select a prompt (step 2 of the prompt order in the docstring)
+ALIASES = {"embeddinggemma-2-query": "query", "embeddinggemma-2-document": "document"}
+# the EmbeddingGemma prompt shapes from the model card: "task: <task> | query: " and "title: <title or none> | text: "
+EG_PREFIX_RE = re.compile(r"^(?:task: [^\n|]*\| query: |title: [^\n]*? \| text: )")
 SKIP_BUCKETS = {2048}   # numerically wrong on the ANE (eg2/README.md, Known issues); never served
 URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
@@ -435,6 +446,15 @@ class Metrics:
                     L[2][k] += 1
 
 
+def resolve_prompt(req_prompt, model, default_prompt):
+    """-> the prompt string to prepend: the request's 'prompt' wins, then a model alias, then --default-prompt.
+    "query" / "document" name the EmbeddingGemma prompts; "none" or "" means no prompt; anything else is literal."""
+    for p in (req_prompt, ALIASES.get(model), default_prompt):
+        if p is not None:
+            return PROMPTS.get(p, p)
+    return ""
+
+
 def b64_image(s, where):
     if not isinstance(s, str) or not s:
         raise BadInput(f"{where}: an image must be a non-empty base64 string or a data: URL")
@@ -532,10 +552,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(503, {"status": "loading", "loaded": t.loaded, "buckets": len(t.buckets), "vision": vis}, path)
         elif path in ("/v1/models", "/models"):
+            dflt = getattr(self.cfg, "default_prompt", None)
+            ids = [(self.cfg.model_name, "default" if dflt not in (None, "", "none") else "none")] + \
+                  [(a, p) for a, p in ALIASES.items() if a != self.cfg.model_name]
             self._send(200, {"object": "list", "data": [{
-                "id": self.cfg.model_name, "object": "model", "created": int(self.cfg.started), "owned_by": "local",
+                "id": mid, "object": "model", "created": int(self.cfg.started), "owned_by": "local",
+                "prompt": dflt if p == "default" else p,
                 "max_tokens": t.max_len, "dimensions": list(MRL_DIMS), "buckets": t.buckets,
-                "modalities": ["text", "image"] if v else ["text"]}]}, "/v1/models")
+                "modalities": ["text", "image"] if v else ["text"]} for mid, p in ids]}, "/v1/models")
         elif path == "/metrics":
             self._send(200, self._metrics_text().encode(), path, "text/plain; version=0.0.4")
         else:
@@ -583,6 +607,11 @@ class Handler(BaseHTTPRequestHandler):
                 items.append([("text", t)])
             elif name in ("prompt", "encoding_format", "model"):
                 req[name] = self._utf8(data, name)
+            elif name == "truncate":
+                txt = self._utf8(data, name).strip().lower()
+                if txt not in ("true", "false", "1", "0"):
+                    raise BadInput("'truncate' must be true or false", "truncate")
+                req[name] = txt in ("true", "1")
             elif name == "dimensions":
                 txt = self._utf8(data, name)
                 try:
@@ -654,8 +683,11 @@ class Handler(BaseHTTPRequestHandler):
             prompt = req.get("prompt")
             if prompt is not None and not isinstance(prompt, str):
                 raise BadInput("'prompt' must be a string", "prompt")
-            prompt = PROMPTS.get(prompt, prompt) or ""
             model = req.get("model"); model = model if isinstance(model, str) and model else self.cfg.model_name
+            prompt = resolve_prompt(prompt, model, getattr(self.cfg, "default_prompt", None))
+            truncate = req.get("truncate", False)
+            if type(truncate) is not bool:
+                raise BadInput("'truncate' must be true or false", "truncate")
             n_img = sum(1 for parts in raw_items for p in parts if p[0] == "image")
             if n_img and self.vision is None:
                 raise BadInput("this server was started without a vision model (--vision-model)")
@@ -683,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(503, "the server is shutting down", path, etype="server_error")
             held = True
             try:
-                items = self._build_items(raw_items, prompt)
+                items = self._build_items(raw_items, prompt, truncate)
             except BadInput as e:
                 return self._error(400, str(e), path, e.param)
             except MM.ImageError as e:
@@ -705,11 +737,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.adm.release()
             self.metrics.enter(-1)
 
-    def _build_items(self, raw_items, prompt):
+    def _build_items(self, raw_items, prompt, truncate=False):
         items = []
         mx = self.text.max_len
+        guard = getattr(self.cfg, "prefix_guard", True)
         for k, parts in enumerate(raw_items):
-            imgs, ntoks, rparts = [], [], ([("text", prompt)] if prompt else [])
+            add = prompt and not (guard and parts[0][0] == "text" and EG_PREFIX_RE.match(parts[0][1]))
+            imgs, ntoks, rparts = [], [], ([("text", prompt)] if add else [])
             for kind, val in parts:
                 if kind == "image":
                     if len(imgs) >= self.cfg.max_images_per_input:
@@ -723,7 +757,14 @@ class Handler(BaseHTTPRequestHandler):
                 rparts.append((kind, val))
             ids = self.tk.encode(MM.render(rparts, ntoks)).ids
             if len(ids) > mx:
-                raise BadInput(f"input[{k}] is {len(ids)} tokens (images count about 280 each); the maximum is {mx}. Split it")
+                if truncate and not imgs:
+                    ids = ids[:mx - 1] + ids[-1:]   # keep <bos> ... and the closing <eos>
+                elif truncate:
+                    raise BadInput(f"input[{k}] is {len(ids)} tokens with images; the maximum is {mx}, and 'truncate' only "
+                                   "applies to text-only items. Split it")
+                else:
+                    raise BadInput(f"input[{k}] is {len(ids)} tokens (images count about 280 each); the maximum is {mx}. "
+                                   f"Split it into chunks (or send \"truncate\": true to cut it to the first {mx} tokens)")
             items.append(Item(ids, imgs))
         return items
 
@@ -802,7 +843,12 @@ def main(argv=None):
     ap.add_argument("--vision-yield-max-s", type=float, default=2.0, help="max wait of the vision child for text queries at a stage boundary")
     ap.add_argument("--weights", default="weights", help="dir with tokenizer.json, embed_f16.npy, vision_pos_f32.npy")
     ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--port", type=int, default=8096)
-    ap.add_argument("--model-name", default="embeddinggemma-2-ane")
+    ap.add_argument("--model-name", default="embeddinggemma-2-ane", help="the id /v1/models lists and the plain model name")
+    ap.add_argument("--default-prompt", default=None, metavar="query|document|none|LITERAL",
+                    help="prompt for requests that set neither 'prompt' nor a prompt alias as 'model' (default: none, "
+                         "i.e. nothing is added; the aliases embeddinggemma-2-query / -document always select theirs)")
+    ap.add_argument("--no-prefix-guard", dest="prefix_guard", action="store_false",
+                    help="always prepend the prompt, even to text that already starts with an EmbeddingGemma prefix")
     ap.add_argument("--vision-cu", choices=("ane", "gpu", "cpu"), default="ane", help="compute units for the vision model")
     ap.add_argument("--vision-idle-s", type=float, default=600, help="unload the vision model after this many idle seconds (0 = never)")
     ap.add_argument("--resize", choices=("torch", "pil"), default="torch", help="image resize: torch = bit-exact with ST (default)")

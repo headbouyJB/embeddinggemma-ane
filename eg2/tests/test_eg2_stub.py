@@ -220,6 +220,34 @@ class TestShutdown(unittest.TestCase):
         self.assertEqual(adm.outstanding, 0)
 
 
+class TestPromptRules(unittest.TestCase):
+    """the prompt order (request 'prompt' > model alias > --default-prompt) and the prefix pattern; no tokenizer needed"""
+
+    def test_precedence(self):
+        Q, D = A.PROMPTS["query"], A.PROMPTS["document"]
+        r = A.resolve_prompt
+        self.assertEqual(r(None, "embeddinggemma-2-ane", None), "")           # no flag, plain name: unchanged (nothing added)
+        self.assertEqual(r(None, "embeddinggemma-2-query", None), Q)
+        self.assertEqual(r(None, "embeddinggemma-2-document", None), D)
+        self.assertEqual(r(None, "embeddinggemma-2-ane", "document"), D)       # the default applies to the plain name
+        self.assertEqual(r(None, "embeddinggemma-2-query", "document"), Q)     # the alias beats the default
+        self.assertEqual(r("document", "embeddinggemma-2-query", "query"), D)  # the request beats the alias
+        self.assertEqual(r("none", "embeddinggemma-2-query", None), "")        # "none" and "" are an explicit no-prompt
+        self.assertEqual(r("", "embeddinggemma-2-query", "query"), "")
+        self.assertEqual(r(None, "x", "none"), "")
+        self.assertEqual(r("my: ", "x", "query"), "my: ")                       # literals pass through
+        self.assertEqual(r(None, "x", "lit: "), "lit: ")
+
+    def test_prefix_pattern(self):
+        m = A.EG_PREFIX_RE.match
+        for t in ("task: search result | query: x", "task: question answering | query: x", "title: none | text: x",
+                  "title: My notes | text: x", "task: code retrieval | query: "):
+            self.assertTrue(m(t), t)
+        for t in ("x", " task: search result | query: x", "Task: search result | query: x", "title: none text: x",
+                  "the title: none | text: x", "task: a\nb | query: x", "title: a\nb | text: x"):
+            self.assertFalse(m(t), t)
+
+
 def _have_tokenizer():
     try:
         import tokenizers  # noqa: F401
@@ -367,7 +395,7 @@ class TestHTTPStub(unittest.TestCase):
         seen = []
         orig = self.H._build_items
 
-        def broken(handler, raw_items, prompt):
+        def broken(handler, raw_items, prompt, truncate=False):
             seen.append(self.adm.outstanding)   # the request slot is taken before images are decoded
             raise RuntimeError("unexpected")
         self.H._build_items = broken
@@ -420,6 +448,71 @@ class TestHTTPStub(unittest.TestCase):
         self.gate.set(); [x.join(10) for x in th]
         self.assertEqual(out, [200] * 4)
         wait_for(lambda: self.adm.outstanding == 0)
+
+    def test_prompt_aliases_default_and_guard(self):
+        enc = lambda t: self.H.tk.encode(t).ids   # noqa: E731
+        Q, D = A.PROMPTS["query"], A.PROMPTS["document"]
+        cases = [({"input": "how to run tests"}, enc("how to run tests")),                      # unchanged default
+                 ({"input": "how to run tests", "model": "embeddinggemma-2-query"}, enc(Q + "how to run tests")),
+                 ({"input": "a doc", "model": "embeddinggemma-2-document"}, enc(D + "a doc")),
+                 ({"input": "a doc", "model": "embeddinggemma-2-query", "prompt": "document"}, enc(D + "a doc")),
+                 ({"input": "a doc", "model": "embeddinggemma-2-query", "prompt": "none"}, enc("a doc")),
+                 # already prefixed (qmd's own formatting): no second prompt, from any source
+                 ({"input": Q + "q", "model": "embeddinggemma-2-query"}, enc(Q + "q")),
+                 ({"input": "title: notes | text: body", "model": "embeddinggemma-2-document"}, enc("title: notes | text: body")),
+                 ({"input": "title: notes | text: body", "prompt": "document"}, enc("title: notes | text: body")),
+                 # a query-prefixed text sent as a document is left alone too (the rule is "any EG prefix")
+                 ({"input": Q + "q", "prompt": "document"}, enc(Q + "q"))]
+        for body, want in cases:
+            st, out = self.req("POST", "/v1/embeddings", body)
+            self.assertEqual(st, 200, out)
+            self.assertEqual(self.ids_of_last(), want, body)
+            self.assertEqual(json.loads(out)["model"], body.get("model", "stub"))
+        old = getattr(self.H.cfg, "default_prompt", None)
+        try:
+            self.H.cfg.default_prompt = "document"
+            self.assertEqual(self.req("POST", "/v1/embeddings", {"input": "a doc"})[0], 200)
+            self.assertEqual(self.ids_of_last(), enc(D + "a doc"))
+            self.assertEqual(self.req("POST", "/v1/embeddings", {"input": "q", "model": "embeddinggemma-2-query"})[0], 200)
+            self.assertEqual(self.ids_of_last(), enc(Q + "q"))
+            self.H.cfg.prefix_guard = False   # --no-prefix-guard: the old behaviour, a second prompt is added
+            self.assertEqual(self.req("POST", "/v1/embeddings", {"input": D + "x"})[0], 200)
+            self.assertEqual(self.ids_of_last(), enc(D + D + "x"))
+        finally:
+            self.H.cfg.default_prompt = old; self.H.cfg.prefix_guard = True
+
+    def test_prompt_guard_only_looks_at_a_leading_text_part(self):
+        img = b64(png())
+        st, out = self.req("POST", "/v1/embeddings", {"input": {"image": img, "text": "title: x | text: y"}, "prompt": "document"})
+        self.assertEqual(st, 200, out)
+        ids = self.ids_of_last()
+        self.assertEqual(ids[:len(self.H.tk.encode("title: none | text: ").ids) - 2],
+                         self.H.tk.encode("title: none | text: ").ids[:-2])   # the image comes first: the prompt is added
+
+    def test_truncate_option(self):
+        long = "word " * 1200   # over the stub's largest bucket (1024; 2048 is skipped)
+        st, body = self.req("POST", "/v1/embeddings", {"input": long})
+        self.assertEqual(st, 400); self.assertIn("truncate", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": ["short", long], "truncate": True})
+        self.assertEqual(st, 200, body)
+        full = self.H.tk.encode(long).ids
+        ids = self.ids_of_last()   # the long item is sorted last
+        self.assertEqual(len(ids), 1024); self.assertEqual(ids[:-1], full[:1023]); self.assertEqual(ids[-1], full[-1])
+        self.assertEqual(json.loads(body)["usage"]["prompt_tokens"], len(self.H.tk.encode("short").ids) + 1024)
+        st, body = self.req("POST", "/v1/embeddings", {"input": {"text": long, "image": b64(png())}, "truncate": True})
+        self.assertEqual(st, 400); self.assertIn("text-only", body)
+        st, body = self.req("POST", "/v1/embeddings", {"input": "x", "truncate": "yes"})
+        self.assertEqual(st, 400); self.assertIn("truncate", body)
+        st, out = self.multipart([(b'Content-Disposition: form-data; name="input"\r\n\r\n', long.encode()),
+                                  (b'Content-Disposition: form-data; name="truncate"\r\n\r\n', b"true")])
+        self.assertEqual(st, 200, out)
+
+    def test_models_lists_the_prompt_aliases(self):
+        st, body = self.req("GET", "/v1/models")
+        d = {m["id"]: m for m in json.loads(body)["data"]}
+        self.assertEqual(set(d), {"stub", "embeddinggemma-2-query", "embeddinggemma-2-document"})
+        self.assertEqual((d["stub"]["prompt"], d["embeddinggemma-2-query"]["prompt"], d["embeddinggemma-2-document"]["prompt"]),
+                         ("none", "query", "document"))
 
     def test_health_models_and_404(self):
         st, body = self.req("GET", "/health")

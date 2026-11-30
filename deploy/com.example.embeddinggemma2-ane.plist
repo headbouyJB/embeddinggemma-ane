@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent template for eg2/server/eg2_server.py (EmbeddingGemma 2). Replace every /ABSOLUTE/PATH/... placeholder
+  (launchd does not expand ~ or $HOME), then install it as a per-user agent the same way as the EG-300M template
+  (top-level README, "Run as a service"). Only validated buckets belong in eg2/pkg/c (bench/build.sh puts them there).
+  For a text-only server, delete the two vision-model lines. Logs go to StandardErrorPath (the server logs to stderr).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.embeddinggemma2-ane</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/venv/bin/python</string>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2/server/eg2_server.py</string>
+    <string>--text-models</string>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2/pkg/c</string>
+    <string>--weights</string>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2/weights</string>
+    <!-- optional: images (4 stage packages on the ANE, in layer order, one comma-separated argument) -->
+    <string>--vision-model</string>
+    <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2/pkg/v/eg2-vision-2520-s0-4.mlmodelc,/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2/pkg/v/eg2-vision-2520-s4-8.mlmodelc,/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2/pkg/v/eg2-vision-2520-s8-12.mlmodelc,/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2/pkg/v/eg2-vision-2520-s12-16.mlmodelc</string>
+    <!-- optional: a prompt for clients that send neither "prompt" nor a prompt alias as "model" (eg2/README.md) -->
+    <!-- <string>--default-prompt</string> <string>document</string> -->
+    <string>--host</string>
+    <string>127.0.0.1</string>
+    <string>--port</string>
+    <string>8096</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/ABSOLUTE/PATH/TO/embeddinggemma-ane/eg2</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>TOKENIZERS_PARALLELISM</key>
+    <string>false</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- restart after any exit, including a crash or a failed model load -->
+  <key>KeepAlive</key>
+  <true/>
+  <!-- at least this many seconds between restarts -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <!-- on stop, launchd sends SIGTERM and waits this long before SIGKILL; the server drains for up to 60 s (--drain-s) -->
+  <key>ExitTimeOut</key>
+  <integer>70</integer>
+
+  <key>StandardOutPath</key>
+  <string>/ABSOLUTE/PATH/TO/LOGS/embeddinggemma2-ane.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/ABSOLUTE/PATH/TO/LOGS/embeddinggemma2-ane.err.log</string>
+</dict>
+</plist>
