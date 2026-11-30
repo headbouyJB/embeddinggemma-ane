@@ -1,9 +1,13 @@
 """Convert the EG2 text path to a fixed-length Core ML mlprogram (fp16 compute, CPU_AND_NE).
 usage: convert.py OUT.mlpackage S [--emb embeds|ids] [--alpha A] [--beta auto:T|F] [--gamma auto:T|F]
-       [--ps auto:T|none] [--gelu tanh|op] [--outs O] [--fp32] [--q8] [--nlayers N]
+       [--ps auto:T|none] [--gelu tanh|op] [--outs O] [--fp32] [--q8] [--nlayers N] [--attn mqa-fold|repeat]
 Inputs: emb=embeds -> "embeds" fp16 [1,S,512] (raw embed_tokens rows; client gathers) + "attention_mask" int32 [1,S]
         emb=ids    -> "input_ids" int32 [1,S] + "attention_mask".   Output "embedding" [1,768] (L2-normalised).
-Scales are calibrated on eg2_ane.calib_texts() (disjoint from the fid and long sets) and written to OUT.scales.json."""
+Scales are calibrated on eg2_ane.calib_texts() (disjoint from the fid and long sets) and written to OUT.scales.json.
+--attn: the attention form (eg2_ane.ATTN). The default mqa-fold is the only one the server loads; "repeat" is the
+transformers form that is wrong on the ANE at S = 2048 (eg2/README.md, Known issues), kept for the repro.
+The package's user_defined_metadata records eg2.attn, eg2.converter (eg2_ane.CONVERTER_VERSION) and eg2.seq; the server
+reads them from the compiled bundle and refuses a bucket without the mqa-fold marker."""
 import argparse, sys, os, time, json, numpy as np, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eg2_ane as E
@@ -15,6 +19,7 @@ ap.add_argument("--emb", default="embeds"); ap.add_argument("--alpha", type=floa
 ap.add_argument("--beta", default="1"); ap.add_argument("--gamma", default="1"); ap.add_argument("--ps", default="none")
 ap.add_argument("--gelu", default="tanh"); ap.add_argument("--outs", type=float, default=1.0)
 ap.add_argument("--fp32", action="store_true"); ap.add_argument("--q8", action="store_true"); ap.add_argument("--nlayers", type=int, default=24)
+ap.add_argument("--attn", default=E.ATTN, choices=E.ATTN_FORMS)
 a = ap.parse_args()
 
 # coremltools 9.0 _cast fails on numpy-2 one-element arrays (same workaround as ../bench/convert.py, the EG-300M build;
@@ -34,13 +39,13 @@ def _cast_fixed(context, node, dtype, dtype_name):
 _O._cast = _cast_fixed
 
 t0 = time.time()
-E.GELU = a.gelu; E.OUTS = a.outs; E.NLAYERS = a.nlayers
+E.GELU = a.gelu; E.OUTS = a.outs; E.NLAYERS = a.nlayers; E.ATTN = a.attn
 W = E.load_weights(); tk = E.tokenizer(); cal = E.calib_texts()
 beta = E.calib(W, cal, tk, "gu", float(a.beta[5:])) if a.beta.startswith("auto:") else float(a.beta)
 gamma = E.calib(W, cal, tk, "pgu", float(a.gamma[5:])) if a.gamma.startswith("auto:") else float(a.gamma)
 if a.ps.startswith("auto:"):
     E.PS.update(E.calib_ps(lambda S: E.fold_scales(E.EG2(W, S).eval(), a.alpha, beta, gamma), cal, tk, float(a.ps[5:])))
-print("beta", beta, "gamma", gamma, "ps sites", len(E.PS), flush=True)
+print("beta", beta, "gamma", gamma, "ps sites", len(E.PS), "attn", a.attn, flush=True)
 json.dump({"args": vars(a), "beta": beta, "gamma": gamma, "ps": E.PS}, open(a.out + ".scales.json", "w"), indent=0)
 S = a.S
 m = E.fold_scales(E.EG2(W, S, a.emb).eval(), a.alpha, beta, gamma)
@@ -67,5 +72,6 @@ ml = ct.convert(traced, convert_to="mlprogram", inputs=ins, outputs=[ct.TensorTy
 if a.q8:
     from coremltools.optimize.coreml import OpLinearQuantizerConfig, OptimizationConfig, linear_quantize_weights
     ml = linear_quantize_weights(ml, config=OptimizationConfig(global_config=OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=512)))
+ml.user_defined_metadata.update({"eg2.attn": a.attn, "eg2.converter": str(E.CONVERTER_VERSION), "eg2.seq": str(S)})
 ml.save(a.out)
 print("saved", a.out, "in %.1f s" % (time.time() - t0), flush=True)

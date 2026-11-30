@@ -28,11 +28,29 @@ def b64(data):
     return base64.b64encode(data).decode()
 
 
-def model_dir():
+def marker_bin(md):
+    """bytes laid out like a compiled bucket's coremldata.bin user_defined_metadata (protobuf map entries)"""
+    out = b"\x0a\x03\x39\x2e\x30"   # some unrelated leading field
+    for k, v in md.items():
+        e = b"\n" + bytes([len(k)]) + k.encode() + b"\x12" + bytes([len(v)]) + v.encode()
+        out += b"\xa2\x06" + bytes([len(e)]) + e
+    return out
+
+
+MARK = {"eg2.attn": "mqa-fold", "eg2.converter": "2"}
+
+
+def model_dir(buckets=None):
+    """stub bucket directories holding only a coremldata.bin; default: 64-1024 marked, 2048 unmarked (an old build)"""
     d = tempfile.mkdtemp(prefix="eg2-stub-")
-    atexit.register(shutil.rmtree, d, True)   # only empty directories named like buckets
-    for S in (64, 384, 512, 1024, 2048):
-        os.mkdir(os.path.join(d, f"eg2-{S}.mlmodelc"))
+    atexit.register(shutil.rmtree, d, True)
+    if buckets is None:
+        buckets = {64: MARK, 384: MARK, 512: MARK, 1024: MARK, 2048: None}
+    for S, md in buckets.items():
+        p = os.path.join(d, f"eg2-{S}.mlmodelc"); os.mkdir(p)
+        if md is not None:
+            with open(os.path.join(p, "coremldata.bin"), "wb") as f:
+                f.write(marker_bin(dict(md, **{"eg2.seq": str(S)})))
     return d
 
 
@@ -218,6 +236,42 @@ class TestShutdown(unittest.TestCase):
         self.assertEqual((a.error, b.error, a.pos, b.pos), (None, None, 3, 4))
         self.assertFalse(t.is_alive() or v.is_alive())
         self.assertEqual(adm.outstanding, 0)
+
+
+class TestBucketMarker(unittest.TestCase):
+    """only buckets with the eg2.attn=mqa-fold build marker are served; an unmarked 2048 never is"""
+
+    def worker(self, buckets, allow=False):
+        return A.TextWorker(model_dir(buckets), "unused", 8, 4, A.Admission(4), allow_unmarked=allow)
+
+    def test_marker_parsing(self):
+        d = model_dir({512: MARK})
+        self.assertEqual(A.bucket_marker(os.path.join(d, "eg2-512.mlmodelc")), dict(MARK, **{"eg2.seq": "512"}))
+        self.assertEqual(A.bucket_marker(d), {})                       # no coremldata.bin: no marker
+        self.assertTrue(A.marker_ok(MARK))
+        for bad in ({}, {"eg2.attn": "repeat", "eg2.converter": "2"}, {"eg2.attn": "mqa-fold", "eg2.converter": "1"},
+                    {"eg2.attn": "mqa-fold"}, {"eg2.attn": "mqa-fold", "eg2.converter": "x"}):
+            self.assertFalse(A.marker_ok(bad), bad)
+
+    def test_marked_2048_is_served_unmarked_and_wrong_forms_are_skipped(self):
+        with self.assertLogs("eg2_server", "WARNING") as cm:
+            w = self.worker({512: MARK, 1792: None, 2048: MARK, 2304: {"eg2.attn": "repeat", "eg2.converter": "2"},
+                             3072: {"eg2.attn": "mqa-fold", "eg2.converter": "1"}})
+        self.assertEqual(w.buckets, [512, 2048])
+        self.assertEqual(sorted(w.skipped), [1792, 2304, 3072])
+        self.assertEqual(sum("SKIPPED" in m for m in cm.output), 3)
+
+    def test_allow_unmarked_never_loads_an_unmarked_2048(self):
+        with self.assertLogs("eg2_server", "WARNING") as cm:
+            w = self.worker({512: None, 1792: None, 2048: None, 2304: {"eg2.attn": "repeat", "eg2.converter": "2"}}, allow=True)
+        self.assertEqual(w.buckets, [512, 1792])                       # loaded with a warning each
+        self.assertEqual(sorted(w.skipped), [2048, 2304])               # a wrong marker is never "unmarked"
+        self.assertEqual(sum("--allow-unmarked-buckets" in m for m in cm.output), 2)
+
+    def test_nothing_servable_is_an_error(self):
+        with self.assertLogs("eg2_server", "WARNING"), self.assertRaises(FileNotFoundError) as cm:
+            self.worker({2048: None, 512: None})
+        self.assertIn("skipped", str(cm.exception))
 
 
 class TestPromptRules(unittest.TestCase):
@@ -492,7 +546,7 @@ class TestHTTPStub(unittest.TestCase):
                          self.H.tk.encode("title: none | text: ").ids[:-2])   # the image comes first: the prompt is added
 
     def test_truncate_option(self):
-        long = "word " * 1200   # over the stub's largest bucket (1024; 2048 is skipped)
+        long = "word " * 1200   # over the stub's largest bucket (1024; the unmarked 2048 is skipped)
         st, body = self.req("POST", "/v1/embeddings", {"input": long})
         self.assertEqual(st, 400); self.assertIn("truncate", body)
         st, body = self.req("POST", "/v1/embeddings", {"input": ["short", long], "truncate": True})
@@ -537,7 +591,8 @@ class TestHTTPStub(unittest.TestCase):
     def test_health_models_and_404(self):
         st, body = self.req("GET", "/health")
         self.assertEqual(st, 200); self.assertIn("vision", json.loads(body))
-        self.assertNotIn(2048, json.loads(body)["buckets"])     # the faulty bucket is never served
+        self.assertNotIn(2048, json.loads(body)["buckets"])     # the unmarked (old-form) 2048 bucket is never served
+        self.assertEqual(json.loads(body)["skipped_buckets"], [2048])
         st, body = self.req("GET", "/v1/models"); self.assertIn("image", body)
         self.assertEqual(self.req("GET", "/secret-probe-path-123")[0], 404)
         st, m = self.req("GET", "/metrics"); self.assertNotIn("probe", m)

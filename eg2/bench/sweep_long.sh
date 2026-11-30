@@ -1,5 +1,6 @@
 #!/bin/bash
-# shape sweep around the faulty 2048 bucket: convert+compile into pkg/sw/ (never pkg/c/), ANE diag (fid, long).
+# shape sweep around the 2048 bucket (faulty in the old repeat form; convert.py's default is now the MQA fold, see
+# sweep_mqa.sh): convert+compile into pkg/sw/ (never pkg/c/), ANE diag (fid, long).
 # Run under lock.sh. The 2048b compile is the one that hung once (eg2/README.md, Known issues); every step here has a
 # hard time limit (bench/to.sh, $TL s, default 600), which the original sweep did not have.
 cd "$(dirname "$0")/.."; mkdir -p pkg/sw; TL=${TL:-600}

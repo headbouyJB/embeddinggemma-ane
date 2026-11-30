@@ -9,6 +9,8 @@ sentence-transformers mean pooling (include_prompt) + Normalize:
          q/k: RMSNorm_w per head (q_norm/k_norm), v: RMSNorm without weight (v_norm); RoPE (sliding: hd 256,
          theta 1e4; full: hd 512, theta 1e6, full rotary); scaling 1.0 (no 1/sqrt(d)); no softcap;
          sliding: 4 q heads / 2 kv, |q-k| <= 512 bidirectional; full: 4 q heads / 1 kv, head_dim 512
+         (full layers: the shared kv head is used through an exact fold of the query heads into the sequence axis,
+         not a repeat; see ATTN)
     m  = down(gelu_tanh(gate(x)) * up(x)), x = pre_ff_norm(h); h += post_ff_norm(m)
     p  = proj(gelu_tanh(ple_gate(h)) * pli[:, :, i]);  h += post_ple_norm(p)      <- reads the RAW residual
     h *= layer_scalar[i]
@@ -53,6 +55,12 @@ GELU = "tanh"   # "tanh" explicit (g*g*g, never pow: coremltools re-fuses it to 
 RC = 1.0
 OUTS = 1.0
 NLAYERS = 24
+# attention form of the full layers: "mqa-fold" (default; the exact MQA fold) or "repeat" (transformers'
+# repeat_interleave of the single kv head; wrong on the ANE at S = 2048, kept for the repro only)
+ATTN = "mqa-fold"
+ATTN_FORMS = ("mqa-fold", "repeat")
+# written into every package's user_defined_metadata by convert.py; the server refuses buckets without it
+CONVERTER_VERSION = 2
 
 
 def t(name, x):
@@ -161,11 +169,23 @@ class Layer(torch.nn.Module):
         v = rms(v, None, self.eps, P + "vn")
         q = q * cos + rot(q) * sin
         k = k * cos + rot(k) * sin
-        k = k.repeat_interleave(NH // nkv, 1)
-        v = v.repeat_interleave(NH // nkv, 1)
-        s = t(P + "scores", torch.matmul(q, k.transpose(-1, -2)))  # scaling 1.0
-        w = torch.softmax(s + mask, -1)
-        c = torch.matmul(w, v).transpose(1, 2).reshape(1, S, NH * hd)
+        if nkv == 1 and ATTN == "mqa-fold":
+            # full layers (4 query heads, 1 kv head), the default: exact MQA fold. The query heads go into the sequence
+            # axis, [1,1,4S,512] @ [1,1,512,S]; the padding row [1,1,1,S] broadcasts over the 4S rows; no repeat.
+            # Same products and sums as the repeat form (bit-identical in fp32 torch).
+            s = t(P + "scores", torch.matmul(q.reshape(1, 1, NH * S, hd), k.transpose(-1, -2)))  # scaling 1.0
+            w = torch.softmax(s + mask, -1)
+            c = torch.matmul(w, v).reshape(1, NH, S, hd)
+        else:
+            # transformers' form: kv heads repeated to NH (a tile op in the graph). In the full layers this is WRONG on
+            # the ANE for query heads 1..3 at some lengths (S = 2048 here; ATTN="repeat" keeps it for the repro). The
+            # sliding layers (4 query / 2 kv heads) keep it: their folds were exact too but measured slower (README).
+            k = k.repeat_interleave(NH // nkv, 1)
+            v = v.repeat_interleave(NH // nkv, 1)
+            s = t(P + "scores", torch.matmul(q, k.transpose(-1, -2)))  # scaling 1.0
+            w = torch.softmax(s + mask, -1)
+            c = torch.matmul(w, v)
+        c = c.transpose(1, 2).reshape(1, S, NH * hd)
         ao = t(P + "o", self.o(c))
         h = t(P + "res1", h + rms(ao, self.ln2 * self.post_gain, self.eps, P + "ln2"))
         x = rms(h, self.ln3, self.eps_res, P + "ln3", RC)

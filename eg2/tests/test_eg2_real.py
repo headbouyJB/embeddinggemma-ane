@@ -122,7 +122,10 @@ class TestReal(unittest.TestCase):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         c.request("GET", "/health"); h = json.loads(c.getresponse().read()); c.close()
         self.assertEqual(h["status"], "ok"); self.assertEqual(h["vision"]["state"], "ready")
-        self.assertNotIn(2048, h["buckets"])
+        # every served bucket carries the mqa-fold build marker (2048 included, when built)
+        for S in h["buckets"]:
+            self.assertTrue(A.marker_ok(A.bucket_marker(os.path.join(ROOT, "pkg", "c", f"eg2-{S}.mlmodelc"))), S)
+        self.assertEqual(h["skipped_buckets"], [])
 
 
 if __name__ == "__main__":

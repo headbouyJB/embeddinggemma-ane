@@ -8,15 +8,14 @@
 #   (bench/ref_st.py) unless VALIDATE=0.
 # Every step has a hard time limit (bench/to.sh, $TL s); a failed or hung shape is recorded in results/build-failed.txt
 # and skipped.
-# S=2048 is refused: that shape is numerically wrong on the ANE (eg2/README.md, Known issues). ALLOW_2048=1 builds it
-# into pkg/repro/ only, for reproducing the fault; it is never placed in pkg/c/.
+# Every bucket uses the exact MQA fold for attention (convert.py --attn mqa-fold, the default), which fixes the S = 2048
+# fault of the older repeat_interleave form (eg2/README.md, Known issues) and carries the build marker the server checks.
+# FLAGS with any other --attn form (e.g. FLAGS="--attn repeat", for the repro) builds into pkg/repro/ only, unvalidated;
+# such a package is never placed in pkg/c/, and the server would refuse it anyway (no mqa-fold marker).
 cd "$(dirname "$0")/.."; mkdir -p pkg/b pkg/c results; TL=${TL:-600}; MINCOS=${MINCOS:-0.9999}; VALIDATE=${VALIDATE:-1}
+case " $FLAGS " in *" --attn mqa-fold "*|*" --attn=mqa-fold "*) OUT0=pkg/c ;; *" --attn"*) OUT0=pkg/repro ;; *) OUT0=pkg/c ;; esac
 for S in "$@"; do
-  OUT=pkg/c
-  if [ "$S" = 2048 ]; then
-    if [ "${ALLOW_2048:-0}" != 1 ]; then echo "2048: refused (wrong on the ANE; ALLOW_2048=1 builds it into pkg/repro/ for the repro)"; continue; fi
-    OUT=pkg/repro; mkdir -p $OUT
-  fi
+  OUT=$OUT0; mkdir -p $OUT
   [ -d $OUT/eg2-$S.mlmodelc ] && { echo "$S: $OUT/eg2-$S.mlmodelc exists, skipped"; continue; }
   t0=$(date +%s)
   rm -f results/conv-$S.log results/conv-$S.rsspeak results/valid-$S.log results/compile-$S.log   # a stale log can never pass a new bucket
@@ -25,6 +24,8 @@ for S in "$@"; do
   if ! bench/to.sh $TL ../venv/bin/python bench/compile.py pkg/b/eg2-$S.mlpackage pkg/b/eg2-$S.mlmodelc > results/compile-$S.log 2>&1; then
     echo "$S compile failed/timeout $(date -u +%T)" | tee -a results/build-failed.txt; rm -rf pkg/b/eg2-$S.mlpackage pkg/b/eg2-$S.mlmodelc; continue; fi
   cp pkg/b/eg2-$S.mlpackage.scales.json pkg/b/eg2-$S.scales.json; rm -rf pkg/b/eg2-$S.mlpackage pkg/b/eg2-$S.mlpackage.scales.json
+  if [ "$OUT" = pkg/c ] && ! grep -aq "mqa-fold" pkg/b/eg2-$S.mlmodelc/coremldata.bin; then   # the server's build marker
+    echo "$S has no eg2.attn=mqa-fold marker: not placed in pkg/c/" | tee -a results/build-failed.txt; rm -rf pkg/b/eg2-$S.mlmodelc; continue; fi
   V="not validated"
   if [ "$VALIDATE" = 1 ] && [ "$OUT" = pkg/c ]; then
     # the first load here is also the on-device ANE compile, hence the same time limit
@@ -38,6 +39,6 @@ for S in "$@"; do
     V="ANE vs fp32 rewrite: docs min $D, queries min $Q"
   fi
   mv pkg/b/eg2-$S.mlmodelc $OUT/; mv pkg/b/eg2-$S.scales.json $OUT/
-  echo "$S ok $(( $(date +%s) - t0 )) s, $(head -1 results/conv-$S.rsspeak), $(grep -h 'rewrite vs ST' results/conv-$S.log | head -1); $V"
+  echo "$S ok -> $OUT $(( $(date +%s) - t0 )) s, $(head -1 results/conv-$S.rsspeak), $(grep -h 'rewrite vs ST' results/conv-$S.log | head -1); $V"
 done
 du -sh pkg/c

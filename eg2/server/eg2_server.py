@@ -55,7 +55,42 @@ ALIASES = {"embeddinggemma-2-query": "query", "embeddinggemma-2-document": "docu
 # the EmbeddingGemma prompt shapes from the model card: "task: <task> | query: " and "title: <title or none> | text: "
 # (the space after "query:" / "text:" is optional: "query:x" and a bare trailing "query:" count as prefixed too)
 EG_PREFIX_RE = re.compile(r"^(?:task: [^\n|]*\| query: ?|title: [^\n]*? \| text: ?)")
-SKIP_BUCKETS = {2048}   # numerically wrong on the ANE (eg2/README.md, Known issues); never served
+# Build marker (bench/convert.py writes it into each package's user_defined_metadata). Only buckets built with the
+# exact MQA fold are served: the older repeat_interleave form is numerically wrong on the ANE at S = 2048
+# (eg2/README.md, Known issues). --allow-unmarked-buckets loads unmarked buckets other than UNMARKED_NEVER, with a warning.
+REQUIRED_ATTN = "mqa-fold"
+MIN_CONVERTER = 2
+UNMARKED_NEVER = {2048}   # an unmarked 2048 bucket is always skipped: that is the shape the old form gets wrong
+_MD_RE = re.compile(rb"\n([\x01-\x7f])(eg2\.[a-z0-9_.]+)\x12([\x00-\x7f])")
+
+
+def bucket_marker(path):
+    """-> the eg2.* user_defined_metadata of a compiled bucket ({} if none), read from its coremldata.bin (a protobuf;
+    each entry is a map field: key string, value string) or, in an .mlpackage, from its model.mlmodel."""
+    out = {}
+    for name in ("coremldata.bin", os.path.join("Data", "com.apple.CoreML", "model.mlmodel")):
+        f = os.path.join(path, name)
+        if not os.path.isfile(f):
+            continue
+        with open(f, "rb") as fh:
+            b = fh.read(1 << 20)   # the metadata sits in the first few kB
+        for m in _MD_RE.finditer(b):
+            if m.group(1)[0] != len(m.group(2)):
+                continue
+            n = m.group(3)[0]; v = b[m.end():m.end() + n]
+            try:
+                out[m.group(2).decode()] = v.decode()
+            except UnicodeDecodeError:
+                pass
+        break
+    return out
+
+
+def marker_ok(md):
+    try:
+        return md.get("eg2.attn") == REQUIRED_ATTN and int(md.get("eg2.converter", "0")) >= MIN_CONVERTER
+    except ValueError:
+        return False
 URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
 
@@ -121,18 +156,31 @@ class Admission:
 class TextWorker(threading.Thread):
     """Owns the text buckets; the only thread that calls their predict()."""
 
-    def __init__(self, model_dir, table_path, slice_n, low_every, admission):
+    def __init__(self, model_dir, table_path, slice_n, low_every, admission, allow_unmarked=False):
         super().__init__(name="text-worker", daemon=True)
         self.slice_n, self.low_every, self.adm = slice_n, max(1, low_every), admission
         self.q = queue.Queue()
         self.ready = threading.Event(); self.failed = None
-        self.paths = {}
-        for p in glob.glob(os.path.join(model_dir, "eg2-*.mlmodelc")):
+        self.paths = {}; self.skipped = {}
+        for p in sorted(glob.glob(os.path.join(model_dir, "eg2-*.mlmodelc"))):
             m = re.search(r"eg2-(\d+)\.mlmodelc$", p.rstrip("/"))
-            if m and int(m.group(1)) not in SKIP_BUCKETS:
-                self.paths[int(m.group(1))] = p
+            if not m:
+                continue
+            S = int(m.group(1)); md = bucket_marker(p)
+            if marker_ok(md):
+                self.paths[S] = p
+            elif allow_unmarked and not md and S not in UNMARKED_NEVER:
+                log.warning("text bucket %d: no build marker (built before the MQA fold); loaded because of "
+                            "--allow-unmarked-buckets. Rebuild it with bench/build.sh", S)
+                self.paths[S] = p
+            else:
+                why = (f"marker {md} is not eg2.attn={REQUIRED_ATTN}, eg2.converter>={MIN_CONVERTER}" if md
+                       else "no build marker (built before the MQA fold)")
+                self.skipped[S] = why
+                log.warning("text bucket %d SKIPPED: %s; rebuild it with bench/build.sh (%s)", S, why, p)
         if not self.paths:
-            raise FileNotFoundError(f"no eg2-<S>.mlmodelc in {model_dir}")
+            raise FileNotFoundError(f"no servable eg2-<S>.mlmodelc in {model_dir}"
+                                    + (f" (skipped: {self.skipped})" if self.skipped else ""))
         self.buckets = sorted(self.paths); self.max_len = self.buckets[-1]
         self.table_path = table_path
         self.models = {}; self.loaded = 0; self.load_s = None; self.predict_s = 0.0
@@ -549,7 +597,8 @@ class Handler(BaseHTTPRequestHandler):
             vis = {"state": v.state if v else "disabled", "loads": v.loads if v else 0, "pid": v.pid if v else None,
                    "last_load_s": round(v.last_load_s, 2) if v and v.last_load_s else None}
             if t.ready.is_set():
-                self._send(200, {"status": "ok", "buckets": t.buckets, "max_tokens": t.max_len, "load_s": round(t.load_s, 2), "vision": vis}, path)
+                self._send(200, {"status": "ok", "buckets": t.buckets, "max_tokens": t.max_len, "load_s": round(t.load_s, 2),
+                                 "skipped_buckets": sorted(getattr(t, "skipped", {})), "vision": vis}, path)
             else:
                 self._send(503, {"status": "loading", "loaded": t.loaded, "buckets": len(t.buckets), "vision": vis}, path)
         elif path in ("/v1/models", "/models"):
@@ -843,7 +892,10 @@ class Server(ThreadingHTTPServer):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--text-models", default="pkg/c", help="directory of eg2-<S>.mlmodelc text buckets (2048 is skipped)")
+    ap.add_argument("--text-models", default="pkg/c", help="directory of eg2-<S>.mlmodelc text buckets; only buckets with "
+                    "the build marker eg2.attn=mqa-fold are loaded (others are skipped with a warning)")
+    ap.add_argument("--allow-unmarked-buckets", action="store_true",
+                    help="also load buckets built before the marker existed (never an unmarked 2048), with a warning")
     ap.add_argument("--vision-model", default=None, help="vision .mlmodelc, or comma-separated stage packages in layer order "
                     "(recommended on the ANE: text queries then wait at most one stage); omit for a text-only server")
     ap.add_argument("--vision-yield-max-s", type=float, default=2.0, help="max wait of the vision child for text queries at a stage boundary")
@@ -875,7 +927,8 @@ def main(argv=None):
 
     from tokenizers import Tokenizer
     adm = Admission(cfg.max_queue)
-    text = TextWorker(cfg.text_models, os.path.join(cfg.weights, "embed_f16.npy"), max(1, cfg.slice), cfg.low_every, adm)
+    text = TextWorker(cfg.text_models, os.path.join(cfg.weights, "embed_f16.npy"), max(1, cfg.slice), cfg.low_every, adm,
+                      cfg.allow_unmarked_buckets)
     vision = VisionWorker(cfg.vision_model, os.path.join(cfg.weights, "vision_pos_f32.npy"), cfg.vision_cu, cfg.vision_idle_s,
                           text, adm, cfg.vision_yield_max_s) if cfg.vision_model else None
     Handler.cfg, Handler.text, Handler.vision, Handler.adm = cfg, text, vision, adm
