@@ -1,4 +1,4 @@
-# Versions used for every number in README.md (Python 3.12.13, macOS 27.2 / 27.2.1)
+# Versions used for every number in docs/embeddinggemma-300m.md (Python 3.12.13, macOS 27.2 / 27.2.1)
 coremltools==9.0
 numpy==2.5.5
 tokenizers==0.23.3

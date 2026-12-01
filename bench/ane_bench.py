@@ -27,7 +27,7 @@ for sp in specs:
     if "@" in p: p, fn = p.split("@")
     t0 = time.perf_counter()
     PATHS[b] = p
-    if p.rstrip("/").endswith(".mlmodelc"):  # pre-compiled: the ANE compile cache applies (see README)
+    if p.rstrip("/").endswith(".mlmodelc"):  # pre-compiled: the ANE compile cache applies (see docs/embeddinggemma-300m.md)
         models[b] = ct.models.CompiledMLModel(p, compute_units=CU, function_name=fn) if fn else ct.models.CompiledMLModel(p, compute_units=CU)
     else:
         models[b] = ct.models.MLModel(p, compute_units=CU, function_name=fn) if fn else ct.models.MLModel(p, compute_units=CU)
@@ -53,7 +53,7 @@ def enc(text):
     # Persistent per-shape input buffers, filled in place. Core ML's MLE5ExecutionStream resetAfterLingering
     # releases the previous input MLFeatureValue on a background dispatch queue; when that dropped the last
     # reference to a numpy array, coremltools freed it there without the GIL -> SIGSEGV in _PyObject_Free
-    # (see README, "Known issues"). Keeping the arrays alive avoids the free.
+    # (see docs/embeddinggemma-300m.md, "Known issues"). Keeping the arrays alive avoids the free.
     if L not in BUFS:
         BUFS[L] = (np.zeros((1, L), np.int32), np.zeros((1, L), np.int32))
         if "--ext" in flags: BUFS[L] += ext_static(L)

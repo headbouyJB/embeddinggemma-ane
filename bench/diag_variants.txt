@@ -1,4 +1,4 @@
-# NAME|convert.py flags|env   (README section "What loses precision on the ANE, and the fixes", table rows in order)
+# NAME|convert.py flags|env   (docs/embeddinggemma-300m.md section "What loses precision on the ANE, and the fixes", table rows in order)
 # These restate the flags of the original sweep (its log, diag-sweep-128.txt, is not in this repo). Original names:
 # naive=v1 resid=v0 resid-ln=v2 resid-maxsub=v3 resid-normmax=m0 first6..first23=k6..k23 beta32=b0 beta128=c1
 # beta128-tanh-normmax=c3 default=c5 tanh-nobeta=c6 sigmoid=c7 beta128-gpu=c1 on CPU_AND_GPU. Differences:

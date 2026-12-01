@@ -1,13 +1,13 @@
 # Porting this approach to another NPU or embedding model
 
-This repo runs EmbeddingGemma-300M on the Apple Neural Engine. This page is for anyone, or their AI assistant, who wants faster, quieter local embeddings on a different NPU:
+This repo runs EmbeddingGemma-300M and EmbeddingGemma 2 on the Apple Neural Engine; the lessons here come mostly from the EmbeddingGemma-300M build ([EmbeddingGemma 2](eg2/README.md) has its own findings). This page is for anyone, or their AI assistant, who wants faster, quieter local embeddings on a different NPU:
 - an Intel Core Ultra NPU via OpenVINO;
 - a Qualcomm Snapdragon X Hexagon NPU via ONNX Runtime's QNN execution provider;
 - an AMD Ryzen AI (XDNA) NPU via the Ryzen AI Software and the Vitis AI execution provider;
 
 and possibly with a different model, such as bge, nomic-embed, gte or Qwen3-Embedding.
 
-Most of what we learned is about fp16 numerics, fixed shapes and checking where ops really run. That part transfers. The Core ML tooling does not. Claims about our own results link to sections of [README.md](README.md). Vendor details link to the vendors' docs as of 2026-11; APIs change between releases, so where this page says **check**, confirm against the docs for your SDK version.
+Most of what we learned is about fp16 numerics, fixed shapes and checking where ops really run. That part transfers. The Core ML tooling does not. Claims about our own results link to sections of the [EmbeddingGemma-300M page](docs/embeddinggemma-300m.md). Vendor details link to the vendors' docs as of 2026-11; APIs change between releases, so where this page says **check**, confirm against the docs for your SDK version.
 
 ## 1. Start here
 
@@ -18,9 +18,9 @@ Before converting anything:
    - throughput in real tokens per second, over a fixed chunk set;
    - query latency for one short query, median and p90;
    - CPU and GPU use while it runs, and peak RSS;
-   - power, if you can read it (on Linux, RAPL or a wall meter; on Windows, the vendor tools). We could not measure power ourselves ([Limits](README.md#limits)).
+   - power, if you can read it (on Linux, RAPL or a wall meter; on Windows, the vendor tools). We could not measure power ourselves ([Limits](docs/embeddinggemma-300m.md#limits)).
 3. **Pick a fidelity reference:** the model in fp32 under sentence-transformers (or the model card's reference code) on the CPU. Save its vectors once and compare every later path against them.
-4. **Switching models means re-embedding everything.** Vectors from different models are not comparable. Even the same model on two engines gives different vectors: ours against llama.cpp Q8_0 were cosine 0.99947 min, and we still recommend a full re-embed rather than mixing ([Limits](README.md#limits)). Prompt prefixes matter too: vectors made with and without a model's query/document prompts are different spaces ([Server](README.md#server)).
+4. **Switching models means re-embedding everything.** Vectors from different models are not comparable. Even the same model on two engines gives different vectors: ours against llama.cpp Q8_0 were cosine 0.99947 min, and we still recommend a full re-embed rather than mixing ([Limits](docs/embeddinggemma-300m.md#limits)). Prompt prefixes matter too: vectors made with and without a model's query/document prompts are different spaces ([Server](docs/embeddinggemma-300m.md#server)).
 
 ## 2. What transfers
 
@@ -28,35 +28,35 @@ Before converting anything:
 
 NPUs usually compute in fp16, bf16 or int8. On Intel's NPU, OpenVINO states the hardware computation precision is FP16 ([OpenVINO NPU device][ov-npu]). A model that is fine in fp32 or bf16 can break in fp16 in four ways we hit.
 
-- **Residual-stream overflow.** In EmbeddingGemma, unscaled residual activations reached about 155k, past fp16's maximum of 65,504. A third-party ANE package without scaling gives NaN on CPU and GPU fp16 for this reason ([What loses precision](README.md#what-loses-precision-on-the-ane-and-the-fixes)).
+- **Residual-stream overflow.** In EmbeddingGemma, unscaled residual activations reached about 155k, past fp16's maximum of 65,504. A third-party ANE package without scaling gives NaN on CPU and GPU fp16 for this reason ([What loses precision](docs/embeddinggemma-300m.md#what-loses-precision-on-the-ane-and-the-fixes)).
   - **Fix:** if every reader of the residual stream is a norm (true of pre-norm transformers with RMSNorm), scale the embeddings and the norm gains that write into the stream by a power of two (we used α = 1/16), and scale those norms' eps by α². This is exact in real arithmetic.
   - **Check for your model:** run the fp32 model on your longest real chunks with forward hooks and log max |activation| per layer. Anything above roughly 30k is a risk. BERT-style post-norm models (bge, gte, nomic) and Qwen3 have different structures; the exact fold differs, so derive it for your graph.
-- **Underflow in late-layer MLP products.** In our layers 19–22, `gelu(gate) * up` peaked near 0.5, so the `down_proj` products fell into fp16 subnormals. The ANE appears to flush those to zero; CPU and GPU fp16 did not ([What loses precision](README.md#what-loses-precision-on-the-ane-and-the-fixes)).
+- **Underflow in late-layer MLP products.** In our layers 19–22, `gelu(gate) * up` peaked near 0.5, so the `down_proj` products fell into fp16 subnormals. The ANE appears to flush those to zero; CPU and GPU fp16 did not ([What loses precision](docs/embeddinggemma-300m.md#what-loses-precision-on-the-ane-and-the-fixes)).
   - **Fix:** fold a per-layer power-of-two scale β into `up_proj` and scale the following norm's eps by β². Calibrate β on texts outside your fidelity set. A power of two keeps the fold exact.
   - **How we found it:** run only the first N layers on the device against the same truncated graph in fp32. Our error started in layers 18–23. Your NPU may or may not flush subnormals; **check** with a small test like the one below.
-- **Vendor-lossy activation ops.** The ANE's native `gelu` op was less accurate than the same function written out with elementary ops ([What loses precision](README.md#what-loses-precision-on-the-ane-and-the-fixes)). Any NPU's fused GELU, SiLU, softmax, LayerNorm or RMSNorm kernel may use a lookup table or a coarser approximation.
+- **Vendor-lossy activation ops.** The ANE's native `gelu` op was less accurate than the same function written out with elementary ops ([What loses precision](docs/embeddinggemma-300m.md#what-loses-precision-on-the-ane-and-the-fixes)). Any NPU's fused GELU, SiLU, softmax, LayerNorm or RMSNorm kernel may use a lookup table or a coarser approximation.
   - **Test each op in isolation**, as [`repro/gelu_ane_repro.py`](repro/gelu_ane_repro.py) does: build a tiny fp16 graph of just that op on evenly spaced inputs, run it on the NPU and on the CPU, and compare both with a float64 reference. Make sure the tiny graph really lands on the NPU: one-op graphs are often placed on the CPU, so the repro wraps the op between two identity linears.
-- **Compiler passes that re-fuse a decomposed op.** We wrote GELU-tanh out with `pow(x, 3)`. A coremltools pass recognised the pattern and put the native `gelu` op back. Writing x³ as `x*x*x` avoided it ([What loses precision](README.md#what-loses-precision-on-the-ane-and-the-fixes)). Every NPU compiler has pattern-matching fusion passes. After a rewrite, inspect the compiled graph, or the vendor's op report, to confirm your version survived.
+- **Compiler passes that re-fuse a decomposed op.** We wrote GELU-tanh out with `pow(x, 3)`. A coremltools pass recognised the pattern and put the native `gelu` op back. Writing x³ as `x*x*x` avoided it ([What loses precision](docs/embeddinggemma-300m.md#what-loses-precision-on-the-ane-and-the-fixes)). Every NPU compiler has pattern-matching fusion passes. After a rewrite, inspect the compiled graph, or the vendor's op report, to confirm your version survived.
 
-In our case all three fixes together took the ANE from cosine 0.979 to 0.99998 (chunks min) against the fp32 graph, and both the β fold and explicit GELU were needed (the table in [What loses precision](README.md#what-loses-precision-on-the-ane-and-the-fixes)). Your model will have its own set: measure, don't copy the numbers.
+In our case all three fixes together took the ANE from cosine 0.979 to 0.99998 (chunks min) against the fp32 graph, and both the β fold and explicit GELU were needed (the table in [What loses precision](docs/embeddinggemma-300m.md#what-loses-precision-on-the-ane-and-the-fixes)). Your model will have its own set: measure, don't copy the numbers.
 
 ### Static shapes and buckets
 
 - **Build fixed-length "buckets"** (for example 64, 384, 512, …, your maximum), pad each input to the smallest bucket that fits, and pass an attention mask so padding does not change the result. Mean pooling must also be masked.
-- **Dynamic shapes can silently fall back to the CPU.** Ours did: with `EnumeratedShapes` every op ran on the CPU at 797 tok/s; with `RangeDim` the compute plan claimed the ANE but the speed equalled `CPU_ONLY` (9,234 vs 9,246 tok/s) ([Limits](README.md#limits)). Trust timing, not only the plan.
-- **Padding is the cost.** With 10 buckets it was +10–11% on our chunks; with 5 buckets, +21–22% ([Limits](README.md#limits)). Choose bucket edges from your real chunk-length histogram.
-- More buckets cost nothing at run time for us, but each one is compiled separately on first load (about 2 minutes for 10; [Limits](README.md#limits)).
+- **Dynamic shapes can silently fall back to the CPU.** Ours did: with `EnumeratedShapes` every op ran on the CPU at 797 tok/s; with `RangeDim` the compute plan claimed the ANE but the speed equalled `CPU_ONLY` (9,234 vs 9,246 tok/s) ([Limits](docs/embeddinggemma-300m.md#limits)). Trust timing, not only the plan.
+- **Padding is the cost.** With 10 buckets it was +10–11% on our chunks; with 5 buckets, +21–22% ([Limits](docs/embeddinggemma-300m.md#limits)). Choose bucket edges from your real chunk-length histogram.
+- More buckets cost nothing at run time for us, but each one is compiled separately on first load (about 2 minutes for 10; [Limits](docs/embeddinggemma-300m.md#limits)).
 
 ### Check placement
 
-- Confirm where every op actually runs. On our build, 2,256 ops ran on the ANE and 6 on the CPU (the embedding gather and integer mask ops) ([What loses precision](README.md#what-loses-precision-on-the-ane-and-the-fixes)). A few CPU ops at the edges are fine; a CPU island in the middle of every layer is not.
-- **Don't trust "ALL" or "AUTO" device settings.** Core ML's `ALL` ran our model on the GPU, at 7 ms a query and up to 14.8 GB RSS, instead of 2.37 ms on the ANE ([Results](README.md#results)). Name the NPU explicitly, and disable CPU fallback while testing so that a missing op fails loudly.
-- Watch the GPU and CPU while the NPU runs: GPU use stayed at most 1% on the M4 Pro, and at its idle baseline on the mini, which confirmed placement independently ([Results](README.md#results)).
+- Confirm where every op actually runs. On our build, 2,256 ops ran on the ANE and 6 on the CPU (the embedding gather and integer mask ops) ([What loses precision](docs/embeddinggemma-300m.md#what-loses-precision-on-the-ane-and-the-fixes)). A few CPU ops at the edges are fine; a CPU island in the middle of every layer is not.
+- **Don't trust "ALL" or "AUTO" device settings.** Core ML's `ALL` ran our model on the GPU, at 7 ms a query and up to 14.8 GB RSS, instead of 2.37 ms on the ANE ([Results](docs/embeddinggemma-300m.md#results)). Name the NPU explicitly, and disable CPU fallback while testing so that a missing op fails loudly.
+- Watch the GPU and CPU while the NPU runs: GPU use stayed at most 1% on the M4 Pro, and at its idle baseline on the mini, which confirmed placement independently ([Results](docs/embeddinggemma-300m.md#results)).
 
 ### Fidelity gate
 
 - Compare every path to the fp32 reference by cosine, per text. Report **min and mean**, separately for documents and queries, and separately for **chunks longer than 512 tokens**: long inputs are where window and mask bugs show.
-- Our results, for scale: chunks min 0.99987 (including the 29 chunks over 512 tokens), queries min 0.99999. llama.cpp Q8_0 on the same texts was 0.99961 / 0.99990 ([Results](README.md#results)).
+- Our results, for scale: chunks min 0.99987 (including the 29 chunks over 512 tokens), queries min 0.99999. llama.cpp Q8_0 on the same texts was 0.99961 / 0.99990 ([Results](docs/embeddinggemma-300m.md#results)).
 - Set your bar before you start, for example "no worse than the path I use today". Compare like with like: the same tokenizer, the same prompts and the same truncation length.
 
 ### Long inputs and sliding-window attention
@@ -71,19 +71,19 @@ Some embedding models use sliding-window attention on some layers. EmbeddingGemm
 
 ### Benchmarking
 
-- Use the **same chunk sets** for every path, and count **real tokens** only, so padding shows up as a cost inside the number ([Results](README.md#results)).
+- Use the **same chunk sets** for every path, and count **real tokens** only, so padding shows up as a cost inside the number ([Results](docs/embeddinggemma-300m.md#results)).
 - Measure **query latency separately** from bulk throughput: they reward different things.
-- Separate **cold load** (first compile) from **warm load**. Ours: about 2 minutes for 10 buckets on first load, 0.47 s cached on the mini (30.6 s on the M4 Pro, where three buckets recompiled). Our system cache held a limited number of programs, and a multifunction package was never cached ([Limits](README.md#limits)). Test what your NPU's cache does after a reboot and after a driver update.
-- Say whether tokenisation and HTTP are included. Ours added about 1.2% and about 0.5 ms per query respectively ([Limits](README.md#limits), [Server results](README.md#server-results)).
-- Repeat runs. Our first bulk pass after a server start was sometimes 7–20% slower, more often under a lowered process priority ([Server results](README.md#server-results)).
+- Separate **cold load** (first compile) from **warm load**. Ours: about 2 minutes for 10 buckets on first load, 0.47 s cached on the mini (30.6 s on the M4 Pro, where three buckets recompiled). Our system cache held a limited number of programs, and a multifunction package was never cached ([Limits](docs/embeddinggemma-300m.md#limits)). Test what your NPU's cache does after a reboot and after a driver update.
+- Say whether tokenisation and HTTP are included. Ours added about 1.2% and about 0.5 ms per query respectively ([Limits](docs/embeddinggemma-300m.md#limits), [Server results](docs/embeddinggemma-300m.md#server-results)).
+- Repeat runs. Our first bulk pass after a server start was sometimes 7–20% slower, more often under a lowered process priority ([Server results](docs/embeddinggemma-300m.md#server-results)).
 
 ### Quantisation
 
-8-bit weights halved our model's size but dropped chunks min to 0.9987, below llama.cpp Q8_0's 0.9996, so we kept fp16 ([Limits](README.md#limits)). Some NPUs need int8 or bf16 (see below). Measure each scheme with the fidelity gate; don't assume 8-bit is "lossless" for embeddings.
+8-bit weights halved our model's size but dropped chunks min to 0.9987, below llama.cpp Q8_0's 0.9996, so we kept fp16 ([Limits](docs/embeddinggemma-300m.md#limits)). Some NPUs need int8 or bf16 (see below). Measure each scheme with the fidelity gate; don't assume 8-bit is "lossless" for embeddings.
 
 ## 3. What does not transfer
 
-These are Apple-specific: coremltools and Core ML packages, `CPU_AND_NE` compute units, `.mlmodelc` compilation and its caching behaviour, multifunction packages, `MLComputePlan`, and the coremltools crash workaround in [Known issues](README.md#known-issues). Rough equivalents:
+These are Apple-specific: coremltools and Core ML packages, `CPU_AND_NE` compute units, `.mlmodelc` compilation and its caching behaviour, multifunction packages, `MLComputePlan`, and the coremltools crash workaround in [Known issues](docs/embeddinggemma-300m.md#known-issues). Rough equivalents:
 
 | concept here | Intel NPU, OpenVINO | Snapdragon X, ONNX Runtime QNN EP | Ryzen AI, Vitis AI EP |
 |---|---|---|---|

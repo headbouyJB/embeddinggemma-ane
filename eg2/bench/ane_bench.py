@@ -34,7 +34,7 @@ def enc(text):
     b = next((x for x in buckets if x >= len(ids)), buckets[-1]); ids = ids[:b]; n = len(ids)
     pad_stats["real"] += n; pad_stats["padded"] += b
     # persistent per-shape input buffers, filled in place (Core ML resetAfterLingering / _PyObject_Free crash
-    # workaround, see Known issues in the top-level README)
+    # workaround, see Known issues in docs/embeddinggemma-300m.md)
     if b not in BUFS:
         BUFS[b] = (np.zeros((1, b, 512), np.float16) if EMBIN == "embeds" else np.zeros((1, b), np.int32), np.zeros((1, b), np.int32))
     x, am = BUFS[b]; am[:] = 0; am[0, :n] = 1

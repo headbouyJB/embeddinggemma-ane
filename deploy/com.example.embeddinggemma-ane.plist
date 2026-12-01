@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   launchd agent template for server/ane_server.py. Replace every /ABSOLUTE/PATH/... placeholder
-  (launchd does not expand ~ or $HOME), then install it as a per-user agent (README, "Run as a service").
+  (launchd does not expand ~ or $HOME), then install it as a per-user agent (docs/embeddinggemma-300m.md, "Run as a service").
   Logs go wherever StandardOutPath / StandardErrorPath point; the server writes its log to stderr.
 -->
 <plist version="1.0">

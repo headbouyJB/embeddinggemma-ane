@@ -208,7 +208,7 @@ class TextWorker(threading.Thread):
         self.table = np.load(self.table_path, mmap_mode="r")
         cu = ct.ComputeUnit.CPU_AND_NE
         # persistent per-bucket input buffers, filled in place (coremltools idle-free SIGSEGV workaround, see Known issues
-        # in the top-level README)
+        # in docs/embeddinggemma-300m.md)
         self.bufs = {S: (np.zeros((1, S, 512), np.float16), np.zeros((1, S), np.int32)) for S in self.buckets}
         t_all = time.perf_counter()
         for S in self.buckets:

@@ -284,7 +284,7 @@ class TestLength(unittest.TestCase):
 @unittest.skipUnless(IDLE_S > 0, "ANE_IDLE_SECONDS=0")
 class TestZIdle(unittest.TestCase):  # "Z": runs last
     def test_idle_then_requests(self):
-        """The known Core ML crash needed several loaded models, lingering inputs and idle time (README, Known issues)."""
+        """The known Core ML crash needed several loaded models, lingering inputs and idle time (docs/embeddinggemma-300m.md, Known issues)."""
         T = bucket_texts() + S["fid"][-10:]
         V0, _ = embed(PORT, T)  # leaves a lingering input on every bucket
         for t in T:

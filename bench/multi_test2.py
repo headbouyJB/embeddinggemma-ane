@@ -1,4 +1,4 @@
-"""Stress: alternate predicts across several loaded bucket packages (crash hunt; see README "Known issues").
+"""Stress: alternate predicts across several loaded bucket packages (crash hunt; see docs/embeddinggemma-300m.md "Known issues").
 usage: N=400 multi_test2.py PKG:S [PKG:S...]"""
 import sys, os, numpy as np, faulthandler; faulthandler.enable()
 if os.environ.get("TORCH"): import torch
